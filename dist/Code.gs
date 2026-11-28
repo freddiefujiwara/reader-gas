@@ -1149,7 +1149,7 @@ function generateRawToken() {
   return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
 }
 
-function issueSession(role) {
+function issueSession(role, privateRssHash = '') {
   const ss = openDataSpreadsheet();
   const sheet = getSheetOrCreate(ss, OWNER_SHEET_NAME, SESSION_HEADERS);
   const now = new Date();
@@ -1157,7 +1157,12 @@ function issueSession(role) {
   const expiresIso = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000).toISOString();
   const token = generateRawToken();
   // Multiple concurrent sessions: issuing never revokes the others.
-  sheet.appendRow([sha256Hex(token), nowIso, expiresIso, '', 0, '', role]);
+  const row = [sha256Hex(token), nowIso, expiresIso, '', 0, '', role];
+  if (role === 'owner' && privateRssHash) {
+    const headers = sheet.getDataRange().getValues()[0];
+    row[ensureColumnIndex(sheet, headers, 'private_rss_hash')] = privateRssHash;
+  }
+  sheet.appendRow(row);
   return { sessionToken: token, expiresAt: expiresIso, role };
 }
 
@@ -1205,7 +1210,9 @@ function validateSession(token) {
       }
     }
     const role = roleIdx >= 0 && row[roleIdx] ? String(row[roleIdx]) : 'owner';
-    return { role, expiresAt };
+    const privateRssIdx = headers.indexOf('private_rss_hash');
+    const privateRssHash = privateRssIdx >= 0 && role === 'owner' ? String(row[privateRssIdx] || '') : '';
+    return privateRssHash ? { role, expiresAt, privateRssHash } : { role, expiresAt };
   }
   return null;
 }
@@ -2970,33 +2977,102 @@ function doGet(e) {
   return jsonOutput({ ok: true, service: 'reader-gas' });
 }
 
-// This preview never enters the shared feed list, article storage, or URL proxy.
-function loadGmailRssPreview(body) {
-  const denied = { ok: false, error: 'gmail_preview_unavailable' };
-  const endpoint = scriptProperty('GMAIL_GAS_RSS_PREVIEW_URL');
-  const gmailSessionToken = body.gmailSessionToken;
-  if (typeof endpoint !== 'string' ||
-      !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
-      typeof gmailSessionToken !== 'string' || gmailSessionToken.length > 2048 ||
-      !/^[\w-]+\.[\w-]{43}$/.test(gmailSessionToken)) return denied;
+// Private feeds are separate from the shared subscriptions and browser database.
+function privateRssEmailHashes() {
+  const raw = scriptProperty('PRIVATE_RSS_ALLOWED_EMAILS') || '';
+  return raw.split(/[,\s]+/).map(value => value.trim().toLowerCase()).filter(Boolean).map(sha256Hex);
+}
+
+function privateRssIdentity(identity) {
+  const clientId = scriptProperty('GOOGLE_CLIENT_ID');
+  if (!clientId || identity.aud !== clientId ||
+      (identity.azp !== undefined && identity.azp !== clientId) ||
+      !['https://accounts.google.com', 'accounts.google.com'].includes(identity.iss) ||
+      !Number.isSafeInteger(Number(identity.exp)) || Number(identity.exp) <= Date.now() / 1000 ||
+      !(identity.email_verified === true || identity.email_verified === 'true')) return '';
+  const email = String(identity.email || '').toLowerCase();
+  const domain = email.split('@')[1];
+  if (!domain || (domain !== 'gmail.com' && identity.hd !== domain)) return '';
+  const hash = sha256Hex(email);
+  return privateRssEmailHashes().includes(hash) ? hash : '';
+}
+
+function privateRssConfigs() {
+  const value = scriptProperty('PRIVATE_RSS_FEEDS');
+  if (!value || value.length > 12000) return [];
   try {
-    const response = UrlFetchApp.fetch(endpoint, {
-      method: 'post',
-      contentType: 'text/plain;charset=UTF-8',
-      payload: JSON.stringify({ action: 'read_rss_preview', sessionToken: gmailSessionToken }),
-      muteHttpExceptions: true,
+    const entries = JSON.parse(value);
+    if (!Array.isArray(entries) || entries.length > 12) return [];
+    const ids = new Set();
+    return entries.map(entry => {
+      const { id, title, endpoint, param, action, token, source } = entry;
+      if (typeof id !== 'string' || !/^[a-z0-9-]{1,64}$/.test(id) || ids.has(id) ||
+        typeof title !== 'string' || !title.trim() || title.length > 80 ||
+        typeof endpoint !== 'string' || !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
+        !['action', 'o'].includes(param) || typeof action !== 'string' || !/^[\w-]{1,48}$/.test(action) ||
+        (source !== undefined && (typeof source !== 'string' || !/^[\w-]{1,48}$/.test(source))) ||
+        typeof token !== 'string' || token.length < 24 || token.length > 512 || !/^[!-~]+$/.test(token)) {
+        throw new Error('Invalid private RSS config');
+      }
+      ids.add(id);
+      return { id, title, endpoint, param, action, token, source };
     });
-    if (response.getResponseCode() !== 200) return denied;
-    const text = response.getContentText();
-    if (text.length > 150000) return denied;
-    const result = JSON.parse(text);
-    if (result?.ok !== true || typeof result.rss !== 'string' ||
-        !result.rss.startsWith('<?xml version="1.0" encoding="UTF-8"?><rss')) return denied;
-    return { ok: true, rss: result.rss };
   } catch {
-    // A fetch exception can contain upstream details. Do not forward or log it.
-    return denied;
+    // Treat malformed configuration as disabled; do not return config or details.
+    return [];
   }
+}
+
+function privateRssItems(feed) {
+  const unavailable = { ok: false, error: 'private_feed_unavailable' };
+  try {
+    const url = feed.endpoint + '?' + feed.param + '=' + encodeURIComponent(feed.action) +
+      (feed.source === undefined ? '' : '&source=' + encodeURIComponent(feed.source)) +
+      '&token=' + encodeURIComponent(feed.token);
+    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    const text = response.getResponseCode() === 200 ? response.getContentText() : '';
+    if (!text || text.length > 180000 || /<!DOCTYPE|<!ENTITY/i.test(text)) return unavailable;
+    const root = XmlService.parse(text).getRootElement();
+    const channel = root.getName() === 'rss' ? root.getChild('channel') : null;
+    if (!channel) return unavailable;
+    const tokenEncoded = encodeURIComponent(feed.token);
+    const clean = value => String(value || '').split(feed.token).join('[redacted]').split(tokenEncoded).join('[redacted]');
+    const seen = new Set();
+    const items = [];
+    for (const item of channel.getChildren('item').slice(0, 30)) {
+      const guid = item.getChildText('guid');
+      if (!guid || guid.length > 300 || guid.includes(feed.token) || guid.includes(tokenEncoded)) continue;
+      const id = sha256Hex(feed.id + ':' + guid);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const author = item.getChildText('creator', XmlService.getNamespace('http://purl.org/dc/elements/1.1/')) ||
+        item.getChildText('author');
+      items.push({
+        id,
+        title: clean(summarize(clean(item.getChildText('title')), 240)),
+        author: clean(summarize(clean(author), 240)),
+        date: toIsoDate(item.getChildText('pubDate')),
+        summary: clean(summarize(clean(item.getChildText('description')), 2500)),
+      });
+      if (items.length >= 20) break;
+    }
+    return { ok: true, items };
+  } catch {
+    // Fetch errors can contain the tokenized URL; never forward or log them.
+    return unavailable;
+  }
+}
+
+function handlePrivateRss(session, action, feedId) {
+  if (session.role !== 'owner' || !session.privateRssHash || !privateRssEmailHashes().includes(session.privateRssHash)) {
+    return { ok: false, error: 'forbidden' };
+  }
+  const feeds = privateRssConfigs();
+  if (action === 'private_rss_list') {
+    return { ok: true, feeds: feeds.map(({ id, title }) => ({ id, title })) };
+  }
+  const feed = feeds.find(entry => entry.id === feedId);
+  return feed ? privateRssItems(feed) : { ok: false, error: 'private_feed_unavailable' };
 }
 
 function doPost(e) {
@@ -3011,7 +3087,7 @@ function doPost(e) {
     if (action === 'exchange_session') {
       const identity = verifyIdToken(body.idToken);
       if (!identity) return jsonOutput({ ok: false, error: 'unauthorized' });
-      const issued = issueSession('owner');
+      const issued = issueSession('owner', privateRssIdentity(identity));
       return jsonOutput({ ok: true, sessionToken: issued.sessionToken, expiresAt: issued.expiresAt, role: 'owner' });
     }
     if (action === 'exchange_share') {
@@ -3022,9 +3098,11 @@ function doPost(e) {
     const sessionToken = body.sessionToken || body.session_token || '';
     const session = validateSession(sessionToken);
     if (!session) return jsonOutput({ ok: false, error: 'unauthorized' });
+    if (action === 'private_rss_list' || action === 'private_rss_read') {
+      return jsonOutput(handlePrivateRss(session, action, body.feedId));
+    }
     // オーナー専用アクション (readonly セッションは一律 forbidden)。
     const ownerActions = {
-      gmail_rss_preview: () => loadGmailRssPreview(body),
       listFeeds: () => buildListFeedsPayload(),
       saveFeed: () => handleSaveFeed(body),
       deleteFeed: () => handleDeleteFeed(body),

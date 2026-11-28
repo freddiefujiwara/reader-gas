@@ -5274,51 +5274,84 @@ test('expand イベント: log_events で保存される', () => {
   } finally { restore(); }
 });
 
-test('Gmail RSS preview requires both authorization layers and stays out of ordinary Reader lists', () => {
+test('shared and legacy owner sessions cannot discover or fetch tokenized RSS; authorized Reader owners can use two formats', () => {
   const ss = new FakeSpreadsheet({});
-  const endpoint = 'https://script.google.com/macros/s/FAKE_DEPLOYMENT/exec';
-  const exampleRss = '<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>Gmail Fixture</title></channel></rss>';
-  const gmailSessionToken = 'fictional-session.' + 't'.repeat(43);
-  const reader = installSpreadsheet(ss, { GMAIL_GAS_RSS_PREVIEW_URL: endpoint });
+  const secret = 'not-a-live-token-example-12345';
+  const endpoint = id => 'https://script.google.com/macros/s/' + id + '/exec';
+  const rows = [
+    { id: 'health', title: '健康', endpoint: endpoint('FAKE_A'), param: 'action', action: 'weekly_rss', token: secret },
+    { id: 'mail', title: 'メール', endpoint: endpoint('FAKE_B'), param: 'o', action: 'rss', token: secret },
+    { id: 'comments', title: 'コメント', endpoint: endpoint('FAKE_C'), param: 'action',
+      action: 'comments_rss', source: 'instagram', token: secret },
+  ];
+  const props = fakePropertiesService({
+    SPREADSHEET_ID: 'fake-spreadsheet-id', ALLOWED_EMAIL: 'owner@example.test,other@example.test',
+    PRIVATE_RSS_ALLOWED_EMAILS: 'owner@example.test', GOOGLE_CLIENT_ID: 'fake-client',
+    PRIVATE_RSS_FEEDS: JSON.stringify(rows),
+  });
   const calls = [];
-  let validGmailSession = false;
-  const fetchMock = installGasGlobals({
-    UrlFetchApp: {
-      fetch(url, options) {
-        calls.push([url, options]);
-        return {
-          getResponseCode: () => 200,
-          getContentText: () => JSON.stringify(validGmailSession ? { ok: true, rss: exampleRss } : { ok: false }),
-        };
-      },
+  let identity = { email: 'owner@example.test', hd: 'example.test', email_verified: true, aud: 'fake-client',
+    iss: 'https://accounts.google.com', exp: String(Math.floor(Date.now() / 1000) + 3600) };
+  const item = { getChildText: key => ({
+    guid: 'fictional-item', title: '架空の項目', creator: 'Fixture', pubDate: 'Sat, 28 Nov 2026 12:00:00 GMT',
+    description: 'トークンは ' + secret + ' &lt;飾り&gt; 部分',
+  })[key] };
+  const restore = installGasGlobals({
+    SpreadsheetApp: { openById: () => ss }, PropertiesService: props.service,
+    ContentService: fakeContentService(), Utilities: fakeUtilities,
+    UrlFetchApp: { fetch(url) {
+      if (url.includes('/tokeninfo?')) return { getResponseCode: () => 200, getContentText: () => JSON.stringify(identity) };
+      calls.push(url);
+      return { getResponseCode: () => 200, getContentText: () => '<rss/>' };
+    } },
+    XmlService: {
+      getNamespace: () => ({}),
+      parse: () => ({ getRootElement: () => ({ getName: () => 'rss',
+        getChild: () => ({ getChildren: () => [item, item] }),
+      }) }),
     },
   });
   const post = obj => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
   try {
-    const owner = issueSession('owner');
-    const shared = issueSession('readonly');
-    const req = { action: 'gmail_rss_preview', gmailSessionToken };
-    assert.deepEqual(post(req), { ok: false, error: 'unauthorized' });
-    assert.deepEqual(post({ ...req, sessionToken: shared.sessionToken }), { ok: false, error: 'forbidden' });
-    assert.equal(post({ ...req, sessionToken: owner.sessionToken, gmailSessionToken: '' }).ok, false);
-    assert.equal(calls.length, 0);
-    assert.equal(post({ ...req, sessionToken: owner.sessionToken }).ok, false);
-    validGmailSession = true;
-    assert.deepEqual(post({ ...req, sessionToken: owner.sessionToken }), { ok: true, rss: exampleRss });
-    assert.equal(calls.length, 2);
-    assert.equal(calls.at(-1)[0], endpoint);
-    assert.deepEqual(JSON.parse(calls.at(-1)[1].payload), {
-      action: 'read_rss_preview', sessionToken: gmailSessionToken,
-    });
-    for (const sessionToken of [owner.sessionToken, shared.sessionToken]) {
-      const listing = post({ action: 'list', sessionToken });
-      assert.equal(listing.ok, true);
-      assert.ok(!JSON.stringify(listing).includes('Gmail Fixture'));
-      assert.ok(!JSON.stringify(listing).includes(endpoint));
+    const legacy = issueSession('owner');
+    const share = issueSession('readonly');
+    const verified = post({ action: 'exchange_session', idToken: 'fictional-identity' });
+    assert.equal(verified.ok, true);
+    const permitted = verified.sessionToken;
+    assert.equal(post({ action: 'private_rss_list' }).error, 'unauthorized');
+    for (const sessionToken of [legacy.sessionToken, share.sessionToken]) {
+      assert.equal(post({ action: 'private_rss_list', sessionToken }).error, 'forbidden');
+      assert.equal(post({ action: 'private_rss_read', sessionToken, feedId: 'health' }).error, 'forbidden');
     }
-    assert.equal(calls.length, 2);
-  } finally {
-    fetchMock();
-    reader();
-  }
+    assert.equal(calls.length, 0);
+    const meta = post({ action: 'private_rss_list', sessionToken: permitted });
+    assert.deepEqual(meta, { ok: true, feeds: [
+      { id: 'health', title: '健康' }, { id: 'mail', title: 'メール' }, { id: 'comments', title: 'コメント' },
+    ] });
+    assert.equal(post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'unknown' }).ok, false);
+    const first = post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' });
+    assert.equal(first.ok, true);
+    assert.equal(first.items.length, 1);
+    assert.match(first.items[0].summary, /redacted/);
+    assert.ok(!JSON.stringify(first).includes(secret));
+    assert.deepEqual(first, post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' }));
+    assert.notEqual(first.items[0].id, post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'mail' }).items[0].id);
+    assert.equal(post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'comments', source: 'ignored' }).ok, true);
+    assert.deepEqual(calls, [
+      endpoint('FAKE_A') + '?action=weekly_rss&token=' + secret,
+      endpoint('FAKE_A') + '?action=weekly_rss&token=' + secret,
+      endpoint('FAKE_B') + '?o=rss&token=' + secret,
+      endpoint('FAKE_C') + '?action=comments_rss&source=instagram&token=' + secret,
+    ]);
+    for (const sessionToken of [permitted, share.sessionToken]) {
+      const standard = post({ action: 'list', sessionToken });
+      assert.equal(standard.ok, true);
+      assert.deepEqual(standard.feeds, []);
+    }
+    identity = { ...identity, hd: 'wrong.example.test' };
+    const offDomain = post({ action: 'exchange_session', idToken: 'other-identity' });
+    assert.equal(post({ action: 'private_rss_list', sessionToken: offDomain.sessionToken }).error, 'forbidden');
+    props.store.PRIVATE_RSS_ALLOWED_EMAILS = '';
+    assert.equal(post({ action: 'private_rss_list', sessionToken: permitted }).error, 'forbidden');
+  } finally { restore(); }
 });
