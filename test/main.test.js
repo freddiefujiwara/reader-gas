@@ -5273,3 +5273,52 @@ test('expand イベント: log_events で保存される', () => {
       ['2026-11-10T00:00:00.000Z', 'expand', 'feed-a', 'A', 'art-1', '記事1', '']);
   } finally { restore(); }
 });
+
+test('Gmail RSS preview requires both authorization layers and stays out of ordinary Reader lists', () => {
+  const ss = new FakeSpreadsheet({});
+  const endpoint = 'https://script.google.com/macros/s/FAKE_DEPLOYMENT/exec';
+  const exampleRss = '<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>Gmail Fixture</title></channel></rss>';
+  const gmailSessionToken = 'fictional-session.' + 't'.repeat(43);
+  const reader = installSpreadsheet(ss, { GMAIL_GAS_RSS_PREVIEW_URL: endpoint });
+  const calls = [];
+  let validGmailSession = false;
+  const fetchMock = installGasGlobals({
+    UrlFetchApp: {
+      fetch(url, options) {
+        calls.push([url, options]);
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify(validGmailSession ? { ok: true, rss: exampleRss } : { ok: false }),
+        };
+      },
+    },
+  });
+  const post = obj => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    const owner = issueSession('owner');
+    const shared = issueSession('readonly');
+    const req = { action: 'gmail_rss_preview', gmailSessionToken };
+    assert.deepEqual(post(req), { ok: false, error: 'unauthorized' });
+    assert.deepEqual(post({ ...req, sessionToken: shared.sessionToken }), { ok: false, error: 'forbidden' });
+    assert.equal(post({ ...req, sessionToken: owner.sessionToken, gmailSessionToken: '' }).ok, false);
+    assert.equal(calls.length, 0);
+    assert.equal(post({ ...req, sessionToken: owner.sessionToken }).ok, false);
+    validGmailSession = true;
+    assert.deepEqual(post({ ...req, sessionToken: owner.sessionToken }), { ok: true, rss: exampleRss });
+    assert.equal(calls.length, 2);
+    assert.equal(calls.at(-1)[0], endpoint);
+    assert.deepEqual(JSON.parse(calls.at(-1)[1].payload), {
+      action: 'read_rss_preview', sessionToken: gmailSessionToken,
+    });
+    for (const sessionToken of [owner.sessionToken, shared.sessionToken]) {
+      const listing = post({ action: 'list', sessionToken });
+      assert.equal(listing.ok, true);
+      assert.ok(!JSON.stringify(listing).includes('Gmail Fixture'));
+      assert.ok(!JSON.stringify(listing).includes(endpoint));
+    }
+    assert.equal(calls.length, 2);
+  } finally {
+    fetchMock();
+    reader();
+  }
+});

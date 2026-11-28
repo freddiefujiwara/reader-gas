@@ -2970,6 +2970,35 @@ function doGet(e) {
   return jsonOutput({ ok: true, service: 'reader-gas' });
 }
 
+// This preview never enters the shared feed list, article storage, or URL proxy.
+function loadGmailRssPreview(body) {
+  const denied = { ok: false, error: 'gmail_preview_unavailable' };
+  const endpoint = scriptProperty('GMAIL_GAS_RSS_PREVIEW_URL');
+  const gmailSessionToken = body.gmailSessionToken;
+  if (typeof endpoint !== 'string' ||
+      !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
+      typeof gmailSessionToken !== 'string' || gmailSessionToken.length > 2048 ||
+      !/^[\w-]+\.[\w-]{43}$/.test(gmailSessionToken)) return denied;
+  try {
+    const response = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'text/plain;charset=UTF-8',
+      payload: JSON.stringify({ action: 'read_rss_preview', sessionToken: gmailSessionToken }),
+      muteHttpExceptions: true,
+    });
+    if (response.getResponseCode() !== 200) return denied;
+    const text = response.getContentText();
+    if (text.length > 150000) return denied;
+    const result = JSON.parse(text);
+    if (result?.ok !== true || typeof result.rss !== 'string' ||
+        !result.rss.startsWith('<?xml version="1.0" encoding="UTF-8"?><rss')) return denied;
+    return { ok: true, rss: result.rss };
+  } catch {
+    // A fetch exception can contain upstream details. Do not forward or log it.
+    return denied;
+  }
+}
+
 function doPost(e) {
   let body;
   try {
@@ -2995,6 +3024,7 @@ function doPost(e) {
     if (!session) return jsonOutput({ ok: false, error: 'unauthorized' });
     // オーナー専用アクション (readonly セッションは一律 forbidden)。
     const ownerActions = {
+      gmail_rss_preview: () => loadGmailRssPreview(body),
       listFeeds: () => buildListFeedsPayload(),
       saveFeed: () => handleSaveFeed(body),
       deleteFeed: () => handleDeleteFeed(body),
