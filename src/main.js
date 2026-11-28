@@ -3005,16 +3005,17 @@ function privateRssConfigs() {
     if (!Array.isArray(entries) || entries.length > 12) return [];
     const ids = new Set();
     return entries.map(entry => {
-      const { id, title, endpoint, param, action, token } = entry;
+      const { id, title, endpoint, param, action, token, source } = entry;
       if (typeof id !== 'string' || !/^[a-z0-9-]{1,64}$/.test(id) || ids.has(id) ||
         typeof title !== 'string' || !title.trim() || title.length > 80 ||
         typeof endpoint !== 'string' || !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
         !['action', 'o'].includes(param) || typeof action !== 'string' || !/^[\w-]{1,48}$/.test(action) ||
+        (source !== undefined && (typeof source !== 'string' || !/^[\w-]{1,48}$/.test(source))) ||
         typeof token !== 'string' || token.length < 24 || token.length > 512 || !/^[!-~]+$/.test(token)) {
         throw new Error('Invalid private RSS config');
       }
       ids.add(id);
-      return { id, title, endpoint, param, action, token };
+      return { id, title, endpoint, param, action, token, source };
     });
   } catch {
     // Treat malformed configuration as disabled; do not return config or details.
@@ -3026,6 +3027,7 @@ function privateRssItems(feed) {
   const unavailable = { ok: false, error: 'private_feed_unavailable' };
   try {
     const url = feed.endpoint + '?' + feed.param + '=' + encodeURIComponent(feed.action) +
+      (feed.source === undefined ? '' : '&source=' + encodeURIComponent(feed.source)) +
       '&token=' + encodeURIComponent(feed.token);
     const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
     const text = response.getResponseCode() === 200 ? response.getContentText() : '';
