@@ -5281,6 +5281,8 @@ test('shared and legacy owner sessions cannot discover or fetch tokenized RSS; a
   const rows = [
     { id: 'health', title: '健康', endpoint: endpoint('FAKE_A'), param: 'action', action: 'weekly_rss', token: secret },
     { id: 'mail', title: 'メール', endpoint: endpoint('FAKE_B'), param: 'o', action: 'rss', token: secret },
+    { id: 'comments', title: 'コメント', endpoint: endpoint('FAKE_C'), param: 'action',
+      action: 'comments_rss', source: 'instagram', token: secret },
   ];
   const props = fakePropertiesService({
     SPREADSHEET_ID: 'fake-spreadsheet-id', ALLOWED_EMAIL: 'owner@example.test,other@example.test',
@@ -5323,7 +5325,9 @@ test('shared and legacy owner sessions cannot discover or fetch tokenized RSS; a
     }
     assert.equal(calls.length, 0);
     const meta = post({ action: 'private_rss_list', sessionToken: permitted });
-    assert.deepEqual(meta, { ok: true, feeds: [{ id: 'health', title: '健康' }, { id: 'mail', title: 'メール' }] });
+    assert.deepEqual(meta, { ok: true, feeds: [
+      { id: 'health', title: '健康' }, { id: 'mail', title: 'メール' }, { id: 'comments', title: 'コメント' },
+    ] });
     assert.equal(post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'unknown' }).ok, false);
     const first = post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' });
     assert.equal(first.ok, true);
@@ -5332,10 +5336,12 @@ test('shared and legacy owner sessions cannot discover or fetch tokenized RSS; a
     assert.ok(!JSON.stringify(first).includes(secret));
     assert.deepEqual(first, post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' }));
     assert.notEqual(first.items[0].id, post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'mail' }).items[0].id);
+    assert.equal(post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'comments', source: 'ignored' }).ok, true);
     assert.deepEqual(calls, [
       endpoint('FAKE_A') + '?action=weekly_rss&token=' + secret,
       endpoint('FAKE_A') + '?action=weekly_rss&token=' + secret,
       endpoint('FAKE_B') + '?o=rss&token=' + secret,
+      endpoint('FAKE_C') + '?action=comments_rss&source=instagram&token=' + secret,
     ]);
     for (const sessionToken of [permitted, share.sessionToken]) {
       const standard = post({ action: 'list', sessionToken });
