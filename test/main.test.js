@@ -48,6 +48,11 @@ import {
   normalizeStarCount,
   normalizeStarMinSec,
   starSettingsOf,
+  normalizeStarSettings,
+  parseStarSettingsJson,
+  getStarSettings_,
+  setStarSettings_,
+  handleSetStarSettings,
   effectiveStarRule,
   planStarSelection,
   normalizePastGuard,
@@ -471,17 +476,86 @@ test('star設定: starSettingsOf / feedToApiShape は未指定を null で返す
   assert.equal(shaped.starMinSec, 45);
 });
 
-test('star設定: effectiveStarRule は保存値だけで決める (モード未指定は none)', () => {
+test('star設定: effectiveStarRule は個別設定があれば優先し、無ければ全体設定に従う', () => {
   const ch = 'https://www.youtube.com/channel/UCxNfaRC6MbAnwSR1Dqqv69A';
   const pl = 'https://www.youtube.com/playlist?list=PLxNfaRC6MbAnwSR1Dqqv69A00';
-  // 種別ごとの既定は無い: 未指定ならどの種別でも 'none'。
-  assert.deepEqual(effectiveStarRule({ url: ch }), { mode: 'none', count: 3, minSec: 90 });
-  assert.deepEqual(effectiveStarRule({ url: pl }), { mode: 'none', count: 3, minSec: 90 });
-  assert.deepEqual(effectiveStarRule({ url: 'https://example.com/feed' }), { mode: 'none', count: 3, minSec: 90 });
+  // 個別設定 (star_mode) が無ければ全体設定に従う。全体設定の
+  // 未指定は既定 (recent / 3本 / 90秒) で、種別では決まらない。
+  assert.deepEqual(effectiveStarRule({ url: ch }), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(effectiveStarRule({ url: pl }), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(effectiveStarRule({ url: 'https://example.com/feed' }), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(effectiveStarRule({ url: ch }, { mode: 'all', count: 5, minSec: 30 }), { mode: 'all', count: 5, minSec: 30 });
+  assert.deepEqual(effectiveStarRule({ url: ch }, { mode: 'none' }), { mode: 'none', count: 3, minSec: 90 });
+  // 個別設定があれば全体設定より優先する。本数・下限の未指定は
+  // 全体設定の値を使う。
   assert.deepEqual(effectiveStarRule({ url: ch, star_mode: 'recent' }), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(effectiveStarRule({ url: ch, star_mode: 'recent' }, { mode: 'recent', count: 7, minSec: 45 }), { mode: 'recent', count: 7, minSec: 45 });
   assert.deepEqual(effectiveStarRule({ url: ch, star_mode: 'recent', star_count: 5 }), { mode: 'recent', count: 5, minSec: 90 });
   assert.deepEqual(effectiveStarRule({ url: ch, star_mode: 'all' }), { mode: 'all', count: 3, minSec: 90 });
   assert.deepEqual(effectiveStarRule({ url: pl, star_mode: 'recent', star_count: 2, star_min_sec: 0 }), { mode: 'recent', count: 2, minSec: 0 });
+});
+
+test('star全体設定: normalizeStarSettings はモード既定とクランプを適用する', () => {
+  assert.deepEqual(normalizeStarSettings(null), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(normalizeStarSettings({}), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(normalizeStarSettings({ mode: 'ALL', count: 5, minSec: 30 }), { mode: 'all', count: 5, minSec: 30 });
+  assert.deepEqual(normalizeStarSettings({ mode: 'junk' }), { mode: 'recent', count: 3, minSec: 90 });
+  // 本数は 1〜20、下限は 0〜86400 へクランプする。
+  assert.deepEqual(normalizeStarSettings({ mode: 'recent', count: 100, minSec: 999999 }), { mode: 'recent', count: 20, minSec: 86400 });
+  assert.deepEqual(normalizeStarSettings({ mode: 'recent', count: 0, minSec: -5 }), { mode: 'recent', count: 1, minSec: 0 });
+  // 数値として読めない項目は既定値を使う。
+  assert.deepEqual(normalizeStarSettings({ mode: 'recent', count: 'x', minSec: null }), { mode: 'recent', count: 3, minSec: 90 });
+});
+
+test('star全体設定: parseStarSettingsJson は壊れた JSON を既定値に倒す', () => {
+  assert.deepEqual(parseStarSettingsJson(''), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(parseStarSettingsJson('not json'), { mode: 'recent', count: 3, minSec: 90 });
+  assert.deepEqual(parseStarSettingsJson('{"mode":"none","count":2,"minSec":0}'), { mode: 'none', count: 2, minSec: 0 });
+});
+
+test('star全体設定: setStarSettings_ で保存し getStarSettings_ で読み戻せる (タブは遅延作成)', () => {
+  const ss = new FakeSpreadsheet({ feeds: [FEED_HEADERS_ROW] });
+  const restore = installSpreadsheet(ss);
+  try {
+    // 保存が無ければ既定値。読み取りではタブを作らない。
+    assert.deepEqual(getStarSettings_(), { mode: 'recent', count: 3, minSec: 90 });
+    assert.equal(ss.sheets['settings'], undefined);
+    const saved = setStarSettings_({ mode: 'recent', count: 5, minSec: 120 });
+    assert.deepEqual(saved, { ok: true, star_settings: { mode: 'recent', count: 5, minSec: 120 } });
+    assert.deepEqual(ss.sheets['settings'].rows[0], ['key', 'value']);
+    assert.equal(ss.sheets['settings'].rows[1][0], 'star_settings');
+    assert.deepEqual(getStarSettings_(), { mode: 'recent', count: 5, minSec: 120 });
+    // 2回目は同じ行を更新する (行は増えない)。範囲外はクランプされる。
+    const updated = setStarSettings_({ mode: 'all', count: 100, minSec: 999999 });
+    assert.deepEqual(updated.star_settings, { mode: 'all', count: 20, minSec: 86400 });
+    assert.equal(ss.sheets['settings'].rows.length, 2);
+    assert.deepEqual(getStarSettings_(), { mode: 'all', count: 20, minSec: 86400 });
+    // 不正な入力は保存せずエラーにする。
+    assert.equal(setStarSettings_({ mode: 'many', count: 3, minSec: 90 }).ok, false);
+    assert.equal(setStarSettings_({ mode: 'recent', count: 'x', minSec: 90 }).ok, false);
+    assert.equal(setStarSettings_(null).ok, false);
+    assert.deepEqual(getStarSettings_(), { mode: 'all', count: 20, minSec: 86400 });
+  } finally { restore(); }
+});
+
+test('star全体設定: handleSetStarSettings は全フィードの RSS キャッシュを落とす', () => {
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW, ['feed-a', 'A', 'https://example.com/a.xml', '', '', '', '', '', '', '', '', '', '', '', '', '']],
+  });
+  const cache = fakeCacheService({ 'rss:v1:feed-a': 'cached-xml' });
+  const restore = installGasGlobals({
+    SpreadsheetApp: { openById: () => ss },
+    PropertiesService: fakePropertiesService({ SPREADSHEET_ID: 'fake-spreadsheet-id' }).service,
+    ContentService: fakeContentService(),
+    Utilities: fakeUtilities,
+    CacheService: cache.service,
+  });
+  try {
+    const res = handleSetStarSettings({ star_settings: { mode: 'none', count: 3, minSec: 90 } });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.star_settings, { mode: 'none', count: 3, minSec: 90 });
+    assert.equal(cache.store.has('rss:v1:feed-a'), false);
+  } finally { restore(); }
 });
 
 test('past_guard: normalizePastGuard は3値以外を未指定に倒し、pastGuardOf は未指定を null で返す', () => {
@@ -4016,10 +4090,11 @@ test('syncYouTubeSubscriptions: 新規チャンネルは仮ジャンル YouTube 
     assert.equal(added[2], 'https://www.youtube.com/channel/' + CH_NEW);
     assert.equal(added[3], 'YouTube');
     assert.equal(added.length, 16);
-    // 新規チャンネルの設定は明示値で作られる (種別既定は持たない)。
-    assert.equal(added[11], 'recent');
-    assert.equal(added[12], 3);
-    assert.equal(added[13], 90);
+    // スター選定は個別設定を持たせない (全体設定に従う)。
+    assert.equal(added[11], '');
+    assert.equal(added[12], '');
+    assert.equal(added[13], '');
+    // 過去分ガードと掃除対象外は明示値で作られる (種別既定は持たない)。
     assert.equal(added[14], 'read');
     assert.equal(added[15], 'on');
     assert.ok(logs.some((m) => m.includes('added=1') && m.includes('deleted=0')), logs.join('\n'));
@@ -4190,11 +4265,34 @@ test('doPost: 書き込み系アクションは readonly セッションで forb
     assert.deepEqual(post({ action: 'saveFeed', sessionToken: readonly.sessionToken, feed: { url: 'https://example.com/c.xml', title: 'C' } }), { ok: false, error: 'forbidden' });
     assert.deepEqual(post({ action: 'deleteFeed', sessionToken: readonly.sessionToken, feedId: 'feed-a' }), { ok: false, error: 'forbidden' });
     assert.deepEqual(post({ action: 'reorderFeeds', sessionToken: readonly.sessionToken, feedIds: ['feed-b', 'feed-a'] }), { ok: false, error: 'forbidden' });
+    assert.deepEqual(post({ action: 'set_star_settings', sessionToken: readonly.sessionToken, star_settings: { mode: 'all', count: 3, minSec: 90 } }), { ok: false, error: 'forbidden' });
     // 拒否された書き込みはシートに一切反映されない
     assert.equal(JSON.stringify(ss.sheets['feeds'].rows), before);
+    assert.equal(ss.sheets['settings'], undefined);
     // 対照: オーナーは同じアクションを通せる
     const owner = issueSession('owner');
     assert.equal(post({ action: 'listFeeds', sessionToken: owner.sessionToken }).ok, true);
+  } finally { restore(); }
+});
+
+test('doPost set_star_settings: オーナーは全体設定を保存でき、list 応答に反映される', () => {
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW],
+    articles: [ARTICLE_HEADERS_ROW],
+  });
+  const restore = installSpreadsheet(ss);
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    const owner = issueSession('owner');
+    const saved = post({ action: 'set_star_settings', sessionToken: owner.sessionToken, star_settings: { mode: 'recent', count: 5, minSec: 30 } });
+    assert.deepEqual(saved, { ok: true, star_settings: { mode: 'recent', count: 5, minSec: 30 } });
+    // list 応答の star_settings に保存値が返る
+    const listed = post({ action: 'list', sessionToken: owner.sessionToken });
+    assert.deepEqual(listed.star_settings, { mode: 'recent', count: 5, minSec: 30 });
+    // 不正なモードは保存されない
+    const bad = post({ action: 'set_star_settings', sessionToken: owner.sessionToken, star_settings: { mode: 'many', count: 5, minSec: 30 } });
+    assert.equal(bad.ok, false);
+    assert.deepEqual(getStarSettings_(), { mode: 'recent', count: 5, minSec: 30 });
   } finally { restore(); }
 });
 
@@ -4239,7 +4337,9 @@ test('doPost listFeeds: 応答のキー集合が固定され、行順と記事�
     const owner = issueSession('owner');
     const res = post({ action: 'listFeeds', sessionToken: owner.sessionToken });
     assert.equal(res.ok, true);
-    assert.deepEqual(Object.keys(res).sort(), ['feeds', 'ok']);
+    assert.deepEqual(Object.keys(res).sort(), ['feeds', 'ok', 'star_settings']);
+    // 全体設定は未保存なら既定値 (recent / 3本 / 90秒) で返る
+    assert.deepEqual(res.star_settings, { mode: 'recent', count: 3, minSec: 90 });
     // シートの行順が表示順としてそのまま返る
     assert.deepEqual(res.feeds.map((f) => f.id), ['feed-b', 'feed-a']);
     assert.deepEqual(Object.keys(res.feeds[0]).sort(), [
@@ -4341,7 +4441,7 @@ test('doPost exchange_session: ID トークンが通れば owner セッション
     assert.equal(issued.role, 'owner');
     assert.ok(issued.sessionToken);
     // 発行されたセッションで listFeeds が通る
-    assert.deepEqual(post({ action: 'listFeeds', sessionToken: issued.sessionToken }), { ok: true, feeds: [] });
+    assert.deepEqual(post({ action: 'listFeeds', sessionToken: issued.sessionToken }), { ok: true, star_settings: { mode: 'recent', count: 3, minSec: 90 }, feeds: [] });
     // シートに残るのはハッシュだけで、生トークンは残らない
     assert.ok(!JSON.stringify(ss.sheets['owner_sessions'].rows).includes(issued.sessionToken));
   } finally { restore(); }
@@ -4429,7 +4529,7 @@ test('computeStarredArticleIds: recent 設定で期間なし・新しい順3本�
     starArticle('a5', 'yt-n', 'vidS00005', '2026-11-10T00:00:00.000Z'),
     starArticle('a6', 'yt-n', 'vidS00006', '2026-09-01T00:00:00.000Z'),
   ];
-  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles, STAR_NOW);
+  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles);
   assert.deepEqual(Object.keys(starred).sort(), ['a1', 'a2', 'a3']);
 });
 
@@ -4445,7 +4545,7 @@ test('computeStarredArticleIds: 音楽ジャンルのチャンネルも recent �
     starArticle('o1', 'yt-own', 'vidO00001', '2023-01-01T00:00:00.000Z'),
     starArticle('o2', 'yt-own', 'vidO00002', '2023-06-01T00:00:00.000Z'),
   ];
-  const starred = computeStarredArticleIds([STAR_FEED_MUSIC, STAR_FEED_OWN], [...music, ...own], STAR_NOW);
+  const starred = computeStarredArticleIds([STAR_FEED_MUSIC, STAR_FEED_OWN], [...music, ...own]);
   // 音楽ジャンルでも通常ルール: 期間制限は無いので古くても新しい順3本
   // (m1 が最新) だけが付き、4本目以降は付かない (旧特別ルールの20本ではない)。
   assert.deepEqual(Object.keys(starred).filter((id) => id.startsWith('m')).sort(), ['m1', 'm2', 'm3']);
@@ -4466,7 +4566,7 @@ test('computeStarredArticleIds: duration_sec が90秒未満の記事は付かず
     mk('s4', 'vidD00004', '2026-11-11T00:00:00.000Z', 300),
     mk('s5', 'vidD00005', '2026-11-10T00:00:00.000Z', 400),
   ];
-  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles, STAR_NOW);
+  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles);
   // s1 (45秒) は数えず、s2・s3 (長さ不明=fail-open)・s4 の3本。
   assert.deepEqual(Object.keys(starred).sort(), ['s2', 's3', 's4']);
 });
@@ -4480,7 +4580,7 @@ test('computeStarredArticleIds: all 設定のプレイリストは全件が付�
   }
   // 手動で外した1本だけは全件クラスでも外れる
   articles.push(starArticle('pOff', 'yt-pl', 'vidPOff0001', '2024-01-01T00:00:00.000Z', 'off'));
-  const starred = computeStarredArticleIds([STAR_FEED_PLAYLIST], articles, STAR_NOW);
+  const starred = computeStarredArticleIds([STAR_FEED_PLAYLIST], articles);
   assert.equal(Object.keys(starred).length, 25);
   assert.ok(starred['p25']);
   assert.ok(!starred['pOff']);
@@ -4494,12 +4594,12 @@ test('computeStarredArticleIds: star_mode=all のチャンネルは全件、none
     starArticle('a4', 'yt-n', 'vidS00004', '2026-11-11T00:00:00.000Z'),
   ];
   const allFeed = { ...STAR_FEED_NORMAL, star_mode: 'all' };
-  assert.deepEqual(Object.keys(computeStarredArticleIds([allFeed], mkArticles(), STAR_NOW)).sort(), ['a1', 'a2', 'a3', 'a4']);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([allFeed], mkArticles())).sort(), ['a1', 'a2', 'a3', 'a4']);
   const noneFeed = { ...STAR_FEED_NORMAL, star_mode: 'none' };
-  assert.deepEqual(Object.keys(computeStarredArticleIds([noneFeed], mkArticles(), STAR_NOW)), []);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([noneFeed], mkArticles())), []);
   const withManual = mkArticles();
   withManual[3].star_override = 'on';
-  assert.deepEqual(Object.keys(computeStarredArticleIds([noneFeed], withManual, STAR_NOW)), ['a4']);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([noneFeed], withManual)), ['a4']);
 });
 
 test('computeStarredArticleIds: star_count と star_min_sec の指定が選定に効く', () => {
@@ -4515,7 +4615,30 @@ test('computeStarredArticleIds: star_count と star_min_sec の指定が選定�
     mk('s3', 'vidD00003', '2026-11-12T00:00:00.000Z', 300),
   ];
   // minSec=0 では45秒も数え、本数2で s1・s2。
-  assert.deepEqual(Object.keys(computeStarredArticleIds([feed], articles, STAR_NOW)).sort(), ['s1', 's2']);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([feed], articles)).sort(), ['s1', 's2']);
+});
+
+test('computeStarredArticleIds: 個別設定の無いフィードは全体設定に従い、個別設定があれば優先する', () => {
+  const plainFeed = { id: 'yt-p', title: '個別なし', url: 'https://www.youtube.com/channel/UCxNfaRC6MbAnwSR1Dqqv69A', category: '' };
+  const articles = [
+    starArticle('p1', 'yt-p', 'vidP00001', '2026-11-14T00:00:00.000Z'),
+    starArticle('p2', 'yt-p', 'vidP00002', '2026-11-13T00:00:00.000Z'),
+    starArticle('p3', 'yt-p', 'vidP00003', '2026-11-12T00:00:00.000Z'),
+    starArticle('p4', 'yt-p', 'vidP00004', '2026-11-11T00:00:00.000Z'),
+  ];
+  // 全体設定が未指定なら既定 (recent / 3本) で選ばれる。
+  assert.deepEqual(Object.keys(computeStarredArticleIds([plainFeed], articles)).sort(), ['p1', 'p2', 'p3']);
+  // 全体設定を変えれば追随する (本数1 / なし / 全件)。
+  assert.deepEqual(Object.keys(computeStarredArticleIds([plainFeed], articles, { mode: 'recent', count: 1, minSec: 90 })), ['p1']);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([plainFeed], articles, { mode: 'none', count: 3, minSec: 90 })), []);
+  assert.deepEqual(Object.keys(computeStarredArticleIds([plainFeed], articles, { mode: 'all', count: 3, minSec: 90 })).sort(), ['p1', 'p2', 'p3', 'p4']);
+  // 個別設定 (all) のあるフィードは、全体設定 (none) より優先される。
+  const mixed = computeStarredArticleIds(
+    [plainFeed, STAR_FEED_PLAYLIST],
+    [...articles, starArticle('q1', 'yt-pl', 'vidQ00001', '2026-11-14T00:00:00.000Z')],
+    { mode: 'none', count: 3, minSec: 90 },
+  );
+  assert.deepEqual(Object.keys(mixed), ['q1']);
 });
 
 test('planStarSelection: none は空、recent は本数と下限で選び、all は入力順の全件', () => {
@@ -4539,7 +4662,7 @@ test('computeStarredArticleIds: 手動オーバーライドが優先され、外
     starArticle('v5', 'yt-n', 'vidNv00005', '2026-11-10T00:00:00.000Z', 'on'),
     starArticle('vOld', 'yt-n', 'vidNv00006', '2026-08-01T00:00:00.000Z', 'on'),
   ];
-  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles, STAR_NOW);
+  const starred = computeStarredArticleIds([STAR_FEED_NORMAL], articles);
   // デフォルトは v1..v3 だが v1 は手動で外したため入らない。
   // v4 は v1 の枠に繰り上がらない (ランキングは記事集合全体で評価)。
   // v5 と vOld はデフォルト外でも手動で付けたため入る。
@@ -4556,7 +4679,7 @@ test('computeStarredArticleIds: 非YouTubeの記事は対象外、未知のオ�
     // 'yes' のような想定外の値は '' (自動判定) として扱い、デフォルトで付く
     starArticle('y1', 'yt-n', 'vidY00001', '2026-11-14T00:00:00.000Z', 'yes'),
   ];
-  const starred = computeStarredArticleIds([webFeed, STAR_FEED_NORMAL], articles, STAR_NOW);
+  const starred = computeStarredArticleIds([webFeed, STAR_FEED_NORMAL], articles);
   assert.deepEqual(Object.keys(starred), ['y1']);
 });
 
@@ -4570,7 +4693,7 @@ test('planStarredAudioTriggers: 手動 on を先頭に寄せ、続いてデフ�
     starArticle('v5', 'yt-n', 'vidNv00005', '2026-11-10T00:00:00.000Z', 'on'),
     starArticle('vOld', 'yt-n', 'vidNv00006', '2026-08-01T00:00:00.000Z', 'on'),
   ];
-  const planned = planStarredAudioTriggers([STAR_FEED_PLAYLIST, STAR_FEED_NORMAL], articles, STAR_NOW);
+  const planned = planStarredAudioTriggers([STAR_FEED_PLAYLIST, STAR_FEED_NORMAL], articles);
   // 手動 on (新しい順: v5 → vOld) が全体の先頭。その後にデフォルト分を
   // フィード順に並べる (プレイリストのデフォルト (全件クラス) → 通常の
   // デフォルト。v1 は off で除く)。v4 はどちらにも入らない。
@@ -4598,7 +4721,7 @@ test('planStarredAudioTriggers + fire: 143本規模の計画は上限200に収�
       articles.push(starArticle(feedId + '-a' + i, feedId, 'vidCN' + f + '_' + i, d));
     }
   }
-  const planned = planStarredAudioTriggers(feeds, articles, STAR_NOW);
+  const planned = planStarredAudioTriggers(feeds, articles);
   assert.equal(planned.length, 143);
   const restore = installGasGlobals({
     PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
@@ -4628,7 +4751,7 @@ test('planStarredAudioTriggers + fire: 上限超過時は手動スターが残�
   const lastFeed = { id: 'yt-pri-last', title: '最後尾', url: 'https://www.youtube.com/channel/UCprilastchannel00', category: '' };
   feeds.push(lastFeed);
   articles.push(starArticle('last-manual', 'yt-pri-last', 'vidPriManual1', '2023-01-01T00:00:00.000Z', 'on'));
-  const planned = planStarredAudioTriggers(feeds, articles, STAR_NOW);
+  const planned = planStarredAudioTriggers(feeds, articles);
   assert.equal(planned.length, 221);
   assert.equal(planned[0], 'vidPriManual1');
   const restore = installGasGlobals({

@@ -46,8 +46,10 @@
 // するのは articles タブの star_override 列 (手動オーバーライド:
 // '' = 自動判定に任せる、'on' = 手動で付けた、'off' = 手動で外した)
 // だけで、実効スターはオーバーライドがあればそれを優先し、無ければ
-// デフォルトルール (フィードのスター選定設定を planStarSelection で
-// 評価した結果) で決める。
+// デフォルトルール (実効スター選定ルールを planStarSelection で
+// 評価した結果) で決める。選定ルールは全体設定 (settings タブの
+// star_settings) が既定で、フィードに個別設定 (feeds タブの
+// star_mode 列) があればそちらを優先する。
 
 const ALLOWED_EMAIL_PROP = 'ALLOWED_EMAIL';
 const TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
@@ -66,6 +68,9 @@ const SUMMARY_MAX_CHARS = 500;
 // 貯める (遅延作成)。生ログは90日保持し、間引きは毎時 fetchFeeds に
 // 相乗りし、最終実行 (スクリプトプロパティ EVENT_PRUNE_LAST_RUN_AT)
 // から7日以上空いたときだけ走る。新しいトリガーは作らない。
+const SETTINGS_SHEET_NAME = 'settings';
+const SETTINGS_HEADERS = ['key', 'value'];
+const STAR_SETTINGS_KEY = 'star_settings';
 const EVENTS_SHEET_NAME = 'events';
 const EVENTS_HEADERS = ['ts', 'type', 'feed_id', 'feed_title', 'article_id', 'article_title', 'seconds'];
 const EVENT_TYPES = {
@@ -1335,8 +1340,9 @@ function selectFetchTargets(feeds) {
 // ?rss= はその JSON の新鮮なエントリを enclosure として配信する。
 // 発火対象は実効スターの付いた動画だけ (スター制)。実効スターは
 // 手動オーバーライド (記事の star_override) を優先し、無ければ
-// フィードのスター選定設定 (effectiveStarRule / planStarSelection)
-// で決まる。失敗しても巡回自体は失敗にしない (fire-and-forget)。
+// 実効スター選定ルール (effectiveStarRule: フィード個別設定 ?? 全体
+// 設定) を planStarSelection で評価して決める。失敗しても巡回自体は
+// 失敗にしない (fire-and-forget)。
 
 const YT_AUDIO_TRIGGER_PER_FEED = 3;
 // 全体キャップ。計画合計はフィードごとの本数や全件モードの
@@ -1357,13 +1363,16 @@ const YT_AUDIO_TRIGGER_MIN_DURATION_SEC = 90;
 // 'all') による (種別既定ではない)。
 const YT_AUDIO_ALWAYS_CHANNEL_ID = 'UCbiDZXbr391oT_vsRiqwPFg';
 
-// --- スター選定の設定 (フィード属性) ---
-// 選定ルールは管理画面からフィードごとに変更できる。保存値は
-// feeds シートの star_mode / star_count / star_min_sec 列で、実効
-// ルールは保存値だけで決める (種別ごとの既定は持たない)。モード
-// 未指定は 'none' (なし)、本数・下限の未指定は一律の既定 (3本・
-// 90秒) を使う。手動オーバーライド (記事の star_override) は、
-// このルールより優先される。
+// --- スター選定の設定 (全体設定＋フィード個別設定) ---
+// 選定ルールは全体設定が既定で、フィードに個別設定があれば
+// そちらを優先する。全体設定は settings シートの star_settings
+// キーに JSON ({ mode, count, minSec }) で保存し、管理画面から
+// 変更できる。未保存 (タブ・キーなし) の既定は recent / 3本 /
+// 90秒。個別設定は feeds シートの star_mode / star_count /
+// star_min_sec 列で、star_mode が空でないフィードだけが個別設定を
+// 持つ (空なら全体設定に従う)。個別設定の中で本数・下限が未指定
+// の項目は全体設定の値を使う。手動オーバーライド (記事の
+// star_override) は、このルールより優先される。
 
 // star_mode の保存値: 'none' / 'recent' / 'all' 以外は '' (= 未指定)。
 function normalizeStarMode(value) {
@@ -1402,15 +1411,55 @@ function starSettingsOf(feed) {
   };
 }
 
-// 実効ルール (純関数): 保存値だけで決める。モード未指定は 'none'。
-// count / minSec は mode が 'recent' のときだけ意味を持ち、未指定は
-// 一律の既定 (YT_AUDIO_TRIGGER_PER_FEED / _MIN_DURATION_SEC) を使う。
-function effectiveStarRule(feed) {
+// 全体設定 (スター選定の既定ルール) の既定値。settings シートに
+// 保存が無い・壊れている場合はこれを使う。
+const STAR_SETTINGS_DEFAULT = {
+  mode: 'recent',
+  count: YT_AUDIO_TRIGGER_PER_FEED,
+  minSec: YT_AUDIO_TRIGGER_MIN_DURATION_SEC,
+};
+
+// 全体設定の正規化 (純関数): { mode, count, minSec } の形に寄せる。
+// mode は none / recent / all のいずれか (不正・未指定は既定の
+// 'recent')。count は 1〜20、minSec は 0〜86400 へクランプし、
+// 数値として読めない場合は既定値を使う。
+function normalizeStarSettings(input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const mode = normalizeStarMode(src.mode) || STAR_SETTINGS_DEFAULT.mode;
+  // null / '' は Number() で 0 に化けるため、未指定として先に落とす。
+  const toNum = (v) => (v === null || v === undefined || v === '' ? NaN : Number(v));
+  let count = toNum(src.count);
+  count = Number.isFinite(count) ? Math.floor(count) : STAR_SETTINGS_DEFAULT.count;
+  count = Math.min(20, Math.max(1, count));
+  let minSec = toNum(src.minSec);
+  minSec = Number.isFinite(minSec) ? Math.floor(minSec) : STAR_SETTINGS_DEFAULT.minSec;
+  minSec = Math.min(86400, Math.max(0, minSec));
+  return { mode, count, minSec };
+}
+
+// settings シートに保存された JSON 文字列を全体設定として読む
+// (純関数)。解釈できない場合は既定値を返す。
+function parseStarSettingsJson(text) {
+  if (!text || typeof text !== 'string') return { ...STAR_SETTINGS_DEFAULT };
+  try {
+    return normalizeStarSettings(JSON.parse(text));
+  } catch (e) {
+    return { ...STAR_SETTINGS_DEFAULT };
+  }
+}
+
+// 実効ルール (純関数): フィードに個別設定 (star_mode が空でない)
+// があればそれを優先し、無ければ全体設定に従う。個別設定の中で
+// 本数・下限が未指定の項目は全体設定の値を使う。全体設定が渡され
+// なければ既定値 (recent / 3本 / 90秒) として扱う。
+function effectiveStarRule(feed, globalSettings) {
+  const global = normalizeStarSettings(globalSettings);
   const settings = starSettingsOf(feed || {});
+  if (!settings.starMode) return global;
   return {
-    mode: settings.starMode || 'none',
-    count: settings.starCount !== null ? settings.starCount : YT_AUDIO_TRIGGER_PER_FEED,
-    minSec: settings.starMinSec !== null ? settings.starMinSec : YT_AUDIO_TRIGGER_MIN_DURATION_SEC,
+    mode: settings.starMode,
+    count: settings.starCount !== null ? settings.starCount : global.count,
+    minSec: settings.starMinSec !== null ? settings.starMinSec : global.minSec,
   };
 }
 
@@ -1435,9 +1484,17 @@ function planStarSelection(videos, rule) {
     return ids;
   }
   if (r.mode !== 'recent') return ids;
-  const count = normalizeStarCount(r.count) || YT_AUDIO_TRIGGER_PER_FEED;
-  const minSecRaw = normalizeStarMinSec(r.minSec);
-  const minSec = minSecRaw !== null ? minSecRaw : YT_AUDIO_TRIGGER_MIN_DURATION_SEC;
+  // ルールは呼び出し側 (実効ルール) で正規化済みの前提だが、直接
+  // 呼ばれた場合に備えてここでも範囲へ寄せる。本数はフィード個別
+  // 設定の上限 (100)、下限は全体設定の上限 (86400) まで許す。
+  const countRaw = Number(r.count);
+  const count = Number.isFinite(countRaw)
+    ? Math.min(100, Math.max(1, Math.floor(countRaw)))
+    : YT_AUDIO_TRIGGER_PER_FEED;
+  const minSecRaw = Number(r.minSec);
+  const minSec = Number.isFinite(minSecRaw)
+    ? Math.min(86400, Math.max(0, Math.floor(minSecRaw)))
+    : YT_AUDIO_TRIGGER_MIN_DURATION_SEC;
   const candidates = list.filter((v) => {
     // 動画IDの無いものは件数上限の枠も使わないよう、最初に除く。
     if (!v || !String(v.videoId || '')) return false;
@@ -1520,15 +1577,14 @@ function groupStarCandidates(feeds, articles) {
 
 // 実効スターが付いた記事IDを { articleId: true } で返す (純関数)。
 // feeds / articles はシート行オブジェクト (snake_case キー)。
-// nowMs はテスト用の差し込み口 (省略時は現在時刻)。
-function computeStarredArticleIds(feeds, articles, nowMs) {
-  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+// globalSettings はスター選定の全体設定 (省略時は既定値)。
+function computeStarredArticleIds(feeds, articles, globalSettings) {
   const { order, byFeedId } = groupStarCandidates(feeds, articles);
   const starred = {};
   order.forEach((feedId) => {
     const group = byFeedId[feedId];
     const defaultIds = {};
-    planStarSelection(group.videos, effectiveStarRule(group.feed)).forEach((videoId) => { defaultIds[videoId] = true; });
+    planStarSelection(group.videos, effectiveStarRule(group.feed, globalSettings)).forEach((videoId) => { defaultIds[videoId] = true; });
     group.infos.forEach((info) => {
       if (!info.articleId) return;
       if (info.override === 'on') starred[info.articleId] = true;
@@ -1546,8 +1602,7 @@ function computeStarredArticleIds(feeds, articles, nowMs) {
 // (YT_AUDIO_TRIGGER_MAX_PER_RUN) は発火側
 // (fireYouTubeAudioTriggers) で付けるが、手動スターが先頭に
 // あるため上限で落ちることはない。
-function planStarredAudioTriggers(feeds, articles, nowMs) {
-  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+function planStarredAudioTriggers(feeds, articles, globalSettings) {
   const { order, byFeedId } = groupStarCandidates(feeds, articles);
   // フィードごとの材料 (デフォルト計画と動画ID→記事情報) を先に揃える。
   const perFeed = order.map((feedId) => {
@@ -1556,7 +1611,7 @@ function planStarredAudioTriggers(feeds, articles, nowMs) {
     group.infos.forEach((info) => {
       if (info.videoId && !infoByVideoId[info.videoId]) infoByVideoId[info.videoId] = info;
     });
-    return { group, infoByVideoId, defaultIds: planStarSelection(group.videos, effectiveStarRule(group.feed)) };
+    return { group, infoByVideoId, defaultIds: planStarSelection(group.videos, effectiveStarRule(group.feed, globalSettings)) };
   });
   const seen = {};
   const ids = [];
@@ -1800,10 +1855,8 @@ function syncYouTubeSubscriptions() {
           title: item.title,
           url: item.url,
           category: YT_SUBSCRIPTION_SYNC_CATEGORY,
-          // 新規チャンネルの設定は明示値で作る (種別既定は持たない)。
-          starMode: 'recent',
-          starCount: YT_AUDIO_TRIGGER_PER_FEED,
-          starMinSec: YT_AUDIO_TRIGGER_MIN_DURATION_SEC,
+          // スター選定は個別設定を持たせない (全体設定に従う)。
+          // 過去分ガードと掃除対象外は明示値で作る (種別既定は持たない)。
           pastGuard: 'read',
           pruneExempt: 'on',
         }, null);
@@ -2040,7 +2093,7 @@ function fetchFeeds(fireTrigger) {
   // シートを読み直して計画する。
   // トリガーの成否は巡回結果に影響させない。
   try {
-    const planned = planStarredAudioTriggers(feeds, readSheetAsObjects(ss, 'articles'));
+    const planned = planStarredAudioTriggers(feeds, readSheetAsObjects(ss, 'articles'), getStarSettings_(ss));
     fireYouTubeAudioTriggers(null, fireTrigger, undefined, planned);
   } catch (e) {
     // 依頼できなくても記事の取り込みは成功として扱う。
@@ -2090,8 +2143,11 @@ function buildListPayload(body) {
   feeds.forEach((f) => { feedById[f.id] = f; });
   const articleRows = readSheetAsObjects(ss, 'articles');
   // スター制: 手動オーバーライド (star_state) と実効スター (starred)
-  // を記事ごとに付ける。実効スターは feeds と記事集合から計算する。
-  const starredIds = computeStarredArticleIds(feeds, articleRows);
+  // を記事ごとに付ける。実効スターは feeds と記事集合と全体設定
+  // (スター選定の既定ルール) から計算する。全体設定は応答にも
+  // 含め、クライアントが実効ルールをミラーできるようにする。
+  const starSettings = getStarSettings_(ss);
+  const starredIds = computeStarredArticleIds(feeds, articleRows, starSettings);
   const merged = articleRows.map((a) => {
     const feed = feedById[a.feed_id];
     return {
@@ -2128,6 +2184,7 @@ function buildListPayload(body) {
     : page;
   return {
     ok: true,
+    star_settings: starSettings,
     articles,
     feeds: feeds.filter((f) => f.id).map((f) => ({
       id: f.id,
@@ -2494,6 +2551,8 @@ function buildListFeedsPayload() {
   const unreadByFeed = countUnreadByFeed(articleRows);
   return {
     ok: true,
+    // 管理画面の全体設定フォームの初期値用 (list 応答と同じ形)。
+    star_settings: getStarSettings_(ss),
     feeds: feeds.filter((f) => f.id).map((f) => feedToApiShape(f, unreadByFeed[f.id] || 0)),
   };
 }
@@ -2712,6 +2771,59 @@ function handleSetStar(body, fireTrigger) {
     }
   }
   return { ok: true, id, star_state: on ? 'on' : 'off', starred: on };
+}
+
+// 全体設定 (スター選定の既定ルール) を settings シートから読む。
+// タブやキーが無ければ既定値を返す (読み取りではタブを作らない)。
+// ss は開き済みのスプレッドシート (省略時は開く)。
+function getStarSettings_(ss) {
+  const book = ss || openDataSpreadsheet();
+  const rows = readSheetAsObjects(book, SETTINGS_SHEET_NAME);
+  const row = rows.filter((r) => String(r.key || '') === STAR_SETTINGS_KEY)[0];
+  return parseStarSettingsJson(row ? String(row.value || '') : '');
+}
+
+// 全体設定を検証して settings シートへ保存する。範囲の寄せは
+// normalizeStarSettings と同じだが、不正な入力は黙って寄せず
+// エラーで返す (管理画面の入力ミスに気付けるように)。
+function setStarSettings_(input) {
+  const src = input && typeof input === 'object' ? input : null;
+  if (!src) return { ok: false, error: 'invalid', message: 'star_settings is required' };
+  const mode = normalizeStarMode(src.mode);
+  if (!mode) return { ok: false, error: 'invalid', message: 'mode must be one of none, recent, all' };
+  const isNum = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+  if (!isNum(src.count)) return { ok: false, error: 'invalid', message: 'count must be a number' };
+  if (!isNum(src.minSec)) return { ok: false, error: 'invalid', message: 'minSec must be a number' };
+  const settings = normalizeStarSettings(src);
+  const ss = openDataSpreadsheet();
+  const sheet = getSheetOrCreate(ss, SETTINGS_SHEET_NAME, SETTINGS_HEADERS);
+  const values = sheet.getDataRange().getValues();
+  const keyIdx = values.length ? values[0].indexOf('key') : 0;
+  const valueIdx = values.length ? values[0].indexOf('value') : 1;
+  const found = findDataRowIndex(values, (row) => String(row[keyIdx] || '') === STAR_SETTINGS_KEY);
+  if (found >= 0) {
+    sheet.getRange(found + 1, valueIdx + 1).setValue(JSON.stringify(settings));
+  } else {
+    const row = [];
+    row[keyIdx] = STAR_SETTINGS_KEY;
+    row[valueIdx] = JSON.stringify(settings);
+    sheet.appendRow(row);
+  }
+  return { ok: true, star_settings: settings };
+}
+
+// set_star_settings アクションの本体 (オーナー専用)。全体設定は
+// 全フィードの実効スターに効くため、保存できたら全フィードの
+// RSS キャッシュを落とす (次回 ?rss= で新しいルールで再生成する)。
+function handleSetStarSettings(body) {
+  const input = body && body.star_settings && typeof body.star_settings === 'object' ? body.star_settings : body;
+  const result = setStarSettings_(input);
+  if (!result.ok) return result;
+  try {
+    const ss = openDataSpreadsheet();
+    readSheetAsObjects(ss, 'feeds').forEach((f) => { if (f.id) invalidateRssCache(f.id); });
+  } catch (e) { /* 落とせなくても TTL で切れる */ }
+  return result;
 }
 
 // --- Usage events (視聴ログ) ---
@@ -2948,7 +3060,7 @@ function doGet(e) {
     const allArticles = readSheetAsObjects(ss, 'articles');
     const rows = allArticles.filter((a) => String(a.feed_id) === rssFeedId);
     // enclosure は実効スターの付いた動画にだけ付ける (スター制)。
-    const starredIds = computeStarredArticleIds(feeds, allArticles);
+    const starredIds = computeStarredArticleIds(feeds, allArticles, getStarSettings_(ss));
     const starredVideoIds = {};
     rows.forEach((a) => {
       if (!starredIds[String(a.id)]) return;
@@ -3004,6 +3116,7 @@ function doPost(e) {
       getShareLinkStatus: () => getShareLinkStatus(),
       revokeShareLink: () => revokeShareLink(),
       set_star: () => handleSetStar(body),
+      set_star_settings: () => handleSetStarSettings(body),
       log_events: () => handleLogEvents(body),
       feed_stats: () => buildFeedStatsPayload(),
     };
