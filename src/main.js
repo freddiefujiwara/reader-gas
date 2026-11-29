@@ -3049,6 +3049,10 @@ function privateRssItems(feed) {
         item.getChildText('author');
       items.push({
         id,
+        // The raw guid lets the client build a link to the source
+        // item (e.g. a Gmail message). It passed the same checks as
+        // the id seed above (non-empty, bounded, token-free).
+        guid: clean(guid),
         title: clean(summarize(clean(item.getChildText('title')), 240)),
         author: clean(summarize(clean(author), 240)),
         date: toIsoDate(item.getChildText('pubDate')),
