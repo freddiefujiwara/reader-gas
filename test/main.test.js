@@ -5332,6 +5332,7 @@ test('shared and legacy owner sessions cannot discover or fetch tokenized RSS; a
     const first = post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' });
     assert.equal(first.ok, true);
     assert.equal(first.items.length, 1);
+    assert.equal(first.items[0].guid, 'fictional-item');
     assert.match(first.items[0].summary, /redacted/);
     assert.ok(!JSON.stringify(first).includes(secret));
     assert.deepEqual(first, post({ action: 'private_rss_read', sessionToken: permitted, feedId: 'health' }));
