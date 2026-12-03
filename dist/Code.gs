@@ -2,8 +2,11 @@
 // 正本は Google Sheets (feeds / articles / owner_sessions の3タブ)。
 // スプレッドシートIDはスクリプトプロパティ SPREADSHEET_ID から読む (コードに直書きしない)。
 // 毎時トリガー fetchFeeds が YouTube フィードだけを巡回して articles へ追記する (v2)。
-// 既読状態は v2 から端末ローカル管理のため、サーバー側に states タブは持たない
-// (doPost の list が返す isRead は常に false。フィード管理も doPost で行う)。
+// 既読状態は v2 から端末ローカル管理だったが、複数デバイス間の同期の
+// ため集約先として read_states タブを持つことにした (sync_read_states、
+// オーナー専用。設計は DESIGN-read-sync.md)。doPost の list が返す
+// isRead は引き続き常に false で、既読の正本はあくまで端末＋同期。
+// フィード管理も doPost で行う。
 // フィード管理 (listFeeds / saveFeed / deleteFeed / reorderFeeds) はオーナー専用とする。
 // 非公開フラグ (is_private) は廃止し、feeds タブの列自体も撤去した。
 // その後、記事の並び順 (sort_order: 'asc' のフィードだけ古い順) を
@@ -87,6 +90,19 @@ const EVENT_TITLE_MAX_CHARS = 200;
 const EVENT_RETENTION_DAYS = 90;
 const EVENT_PRUNE_PROP = 'EVENT_PRUNE_LAST_RUN_AT';
 const EVENT_PRUNE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+// 既読同期 (sync_read_states): read_states タブ (遅延作成) に1記事1行で
+// 持ち、列は article_id / is_read (1|0) / updated_at (状態を変えた
+// 端末の申告) / received_at (サーバーの受領時刻)。勝敗は updated_at の
+// 最終書き込み勝ち (LWW) で、pull の透かしはクライアント時刻ではなく
+// received_at を使う。保持は180日で、掃除は events の間引きゲート
+// (7日間隔) に相乗りする。
+const READ_STATES_SHEET_NAME = 'read_states';
+const READ_STATES_HEADERS = ['article_id', 'is_read', 'updated_at', 'received_at'];
+const READ_SYNC_MAX_CHANGES_PER_REQUEST = 200;
+const READ_SYNC_MAX_PULL = 500;
+const READ_SYNC_ID_MAX_CHARS = 128;
+const READ_SYNC_FUTURE_CLAMP_MS = 24 * 60 * 60 * 1000;
+const READ_STATES_RETENTION_DAYS = 180;
 
 // --- Sheets helpers (xuexi-gas と同型) ---
 
@@ -3020,14 +3036,176 @@ function pruneOldEvents(nowIso) {
 
 // 最終実行から EVENT_PRUNE_INTERVAL_MS 以上空いているときだけ
 // pruneOldEvents を走らせるゲート (fetchFeeds から相乗り)。
+// 既読状態の掃除 (180日) も同じゲートに相乗りする。
 function maybePruneOldEvents(nowMs) {
   const now = typeof nowMs === 'number' ? nowMs : Date.now();
   const props = PropertiesService.getScriptProperties();
   const last = Number(props.getProperty(EVENT_PRUNE_PROP) || 0);
   if (Number.isFinite(last) && last > 0 && now - last < EVENT_PRUNE_INTERVAL_MS) return false;
   pruneOldEvents(new Date(now).toISOString());
+  try {
+    pruneOldReadStates(new Date(now).toISOString());
+  } catch (e) {
+    // 既読状態を間引けなくても生ログの間引きは済んでいる。
+  }
   props.setProperty(EVENT_PRUNE_PROP, String(now));
   return true;
+}
+
+// --- 既読同期 (sync_read_states) ---
+
+// 既読の変更申告1件を検証し、保存できる形
+// { articleId, isRead (1|0), updatedAt (ISO) } にする。不正な項目は
+// null を返し、その項目だけを飛ばす (log_events の項目検証と同型)。
+// updated_at がサーバー時刻より24時間以上先の申告は、時計ずれと
+// みなしてサーバー時刻に丸める (LWW の勝敗を歪めないため)。
+function sanitizeReadStateChange(raw, nowMs) {
+  if (!raw || typeof raw !== 'object') return null;
+  const articleId = asText(raw.article_id || raw.articleId);
+  if (!articleId || articleId.length > READ_SYNC_ID_MAX_CHARS) return null;
+  let isRead;
+  if (raw.is_read === true || raw.is_read === 1) isRead = 1;
+  else if (raw.is_read === false || raw.is_read === 0) isRead = 0;
+  else return null;
+  const updatedMs = Date.parse(asText(raw.updated_at || raw.updatedAt));
+  if (!Number.isFinite(updatedMs)) return null;
+  const clampedMs = updatedMs > nowMs + READ_SYNC_FUTURE_CLAMP_MS ? nowMs : updatedMs;
+  return { articleId, isRead, updatedAt: new Date(clampedMs).toISOString() };
+}
+
+// 1リクエスト分 (最大 READ_SYNC_MAX_CHANGES_PER_REQUEST 件) を検証し、
+// 保存できる申告だけを返す。
+function sanitizeReadStateChanges(input, nowMs) {
+  if (!Array.isArray(input)) return [];
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const out = [];
+  input.slice(0, READ_SYNC_MAX_CHANGES_PER_REQUEST).forEach((raw) => {
+    const change = sanitizeReadStateChange(raw, now);
+    if (change) out.push(change);
+  });
+  return out;
+}
+
+// 保存済みの行 (オブジェクト配列) へ変更申告を LWW で適用し、新しい
+// 行リストを返す純関数。申告の updated_at が保存値より新しい記事だけ
+// 更新し、未知の記事は追加する。同点・古い申告は保存値が勝つため、
+// 同じ申告の再送でも結果は変わらない (冪等)。received_at は適用した
+// 申告についてだけ受け取り時刻へ進める。
+function applyReadStateChanges(rows, changes, receivedAtIso) {
+  const byId = {};
+  const order = [];
+  (rows || []).forEach((r) => {
+    const id = asText(r && r.article_id);
+    if (!id || byId[id]) return;
+    byId[id] = {
+      article_id: id,
+      is_read: isTruthy(r.is_read) ? 1 : 0,
+      updated_at: cellIso(r.updated_at),
+      received_at: cellIso(r.received_at),
+    };
+    order.push(id);
+  });
+  (changes || []).forEach((c) => {
+    const cur = byId[c.articleId];
+    if (cur && !(c.updatedAt > cur.updated_at)) return;
+    if (!cur) order.push(c.articleId);
+    byId[c.articleId] = {
+      article_id: c.articleId,
+      is_read: c.isRead,
+      updated_at: c.updatedAt,
+      received_at: receivedAtIso,
+    };
+  });
+  return order.map((id) => byId[id]);
+}
+
+// pull の応答計画を立てる純関数。since (前回の透かし) が無い・
+// 解釈できない・保持期間 (180日) より古い場合は全行を full として
+// 返す。差分は received_at が since より後の行。いずれも received_at
+// 昇順で最大 READ_SYNC_MAX_PULL 件までで、透かしは返した最後の行の
+// received_at (0件ならサーバー現在時刻)。上限で打ち切った残りは
+// 透かしが進むため次回の差分 pull で届く。
+function planReadStatesPull(rows, since, nowIso) {
+  const nowMs = Date.parse(nowIso || '') || Date.now();
+  const sinceMs = typeof since === 'string' && since ? Date.parse(since) : NaN;
+  const full = !Number.isFinite(sinceMs)
+    || nowMs - sinceMs > READ_STATES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const sorted = (rows || []).slice().sort((a, b) => {
+    const ra = cellIso(a && a.received_at);
+    const rb = cellIso(b && b.received_at);
+    return ra < rb ? -1 : ra > rb ? 1 : 0;
+  });
+  const sinceIso = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString() : '';
+  const matched = full
+    ? sorted
+    : sorted.filter((r) => cellIso(r && r.received_at) > sinceIso);
+  const page = matched.slice(0, READ_SYNC_MAX_PULL);
+  const states = page.map((r) => ({
+    article_id: asText(r.article_id),
+    is_read: isTruthy(r.is_read),
+    updated_at: cellIso(r.updated_at),
+  }));
+  const watermark = page.length
+    ? cellIso(page[page.length - 1].received_at)
+    : new Date(nowMs).toISOString();
+  return { states, watermark, full };
+}
+
+// sync_read_states アクションの本体: 端末からの既読変更を LWW で
+// 取り込み (push)、透かし以降の状態を返す (pull)。read_states タブは
+// 無ければ作る。変更があったときだけシートを書き戻す。
+function handleSyncReadStates(body, nowIso) {
+  const nowMs = Date.parse(nowIso || '') || Date.now();
+  const receivedAt = new Date(nowMs).toISOString();
+  const ss = openDataSpreadsheet();
+  const sheet = getSheetOrCreate(ss, READ_STATES_SHEET_NAME, READ_STATES_HEADERS);
+  const existing = readSheetAsObjects(ss, READ_STATES_SHEET_NAME);
+  const changes = sanitizeReadStateChanges(body && body.changes, nowMs);
+  let rows = existing;
+  if (changes.length) {
+    rows = applyReadStateChanges(existing, changes, receivedAt);
+    replaceSheetValues(sheet, [READ_STATES_HEADERS].concat(
+      rows.map((r) => [r.article_id, r.is_read, r.updated_at, r.received_at])
+    ));
+  }
+  const pull = planReadStatesPull(rows, body && body.since, receivedAt);
+  return { ok: true, states: pull.states, watermark: pull.watermark, full: pull.full };
+}
+
+// 180日超の既読状態の間引き計画を立てる純関数 (planEventPrune と同型)。
+// updated_at が解釈できない行は消さない。
+function planReadStatesPrune(rows, nowIso) {
+  const nowMs = Date.parse(nowIso || '') || Date.now();
+  const cutoffMs = nowMs - READ_STATES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const pruneIndexes = [];
+  (rows || []).forEach((r, i) => {
+    const t = Date.parse(cellIso(r && r.updated_at) || '');
+    if (!Number.isFinite(t) || t >= cutoffMs) return;
+    pruneIndexes.push(i);
+  });
+  return pruneIndexes;
+}
+
+// 180日超の既読状態を read_states タブから間引く (pruneOldEvents と同型)。
+function pruneOldReadStates(nowIso) {
+  const now = nowIso || new Date().toISOString();
+  const ss = openDataSpreadsheet();
+  const sheet = ss.getSheetByName(READ_STATES_SHEET_NAME);
+  if (!sheet) return { ok: true, pruned: 0 };
+  const values = sheet.getDataRange().getValues();
+  if (values.length < 2) return { ok: true, pruned: 0 };
+  const headers = values[0];
+  const rows = values.slice(1).map((row) => rowObject(headers, row));
+  const pruneIndexes = planReadStatesPrune(rows, now);
+  if (!pruneIndexes.length) return { ok: true, pruned: 0 };
+  const drop = {};
+  pruneIndexes.forEach((i) => { drop[i] = true; });
+  const remaining = [values[0]];
+  for (let i = 1; i < values.length; i++) {
+    if (!drop[i - 1]) remaining.push(values[i]);
+  }
+  replaceSheetValues(sheet, remaining);
+  return { ok: true, pruned: pruneIndexes.length };
 }
 
 
@@ -3118,6 +3296,7 @@ function doPost(e) {
       set_star: () => handleSetStar(body),
       set_star_settings: () => handleSetStarSettings(body),
       log_events: () => handleLogEvents(body),
+      sync_read_states: () => handleSyncReadStates(body),
       feed_stats: () => buildFeedStatsPayload(),
     };
     if (Object.prototype.hasOwnProperty.call(ownerActions, action)) {
