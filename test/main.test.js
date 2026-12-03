@@ -105,6 +105,13 @@ import {
   planEventPrune,
   pruneOldEvents,
   maybePruneOldEvents,
+  sanitizeReadStateChange,
+  sanitizeReadStateChanges,
+  applyReadStateChanges,
+  planReadStatesPull,
+  handleSyncReadStates,
+  planReadStatesPrune,
+  pruneOldReadStates,
   doGet,
   doPost,
 } from '../src/main.js';
@@ -5394,5 +5401,264 @@ test('expand イベント: log_events で保存される', () => {
     // expand 行は seconds を持たず、article_id / article_title を保持して保存される
     assert.deepEqual(ss.sheets['events'].rows[1],
       ['2026-11-10T00:00:00.000Z', 'expand', 'feed-a', 'A', 'art-1', '記事1', '']);
+  } finally { restore(); }
+});
+
+const READ_STATES_HEADERS_ROW = ['article_id', 'is_read', 'updated_at', 'received_at'];
+
+test('sanitizeReadStateChange: 真偽 (true/false/1/0) を 1/0 に正規化し、不正な項目は null', () => {
+  const nowMs = Date.parse('2026-12-04T00:00:00.000Z');
+  assert.deepEqual(
+    sanitizeReadStateChange({ article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }, nowMs),
+    { articleId: 'art-1', isRead: 1, updatedAt: '2026-12-03T10:00:00.000Z' }
+  );
+  assert.deepEqual(
+    sanitizeReadStateChange({ article_id: 'art-1', is_read: 0, updated_at: '2026-12-03T10:00:00Z' }, nowMs),
+    { articleId: 'art-1', isRead: 0, updatedAt: '2026-12-03T10:00:00.000Z' }
+  );
+  // article_id が無い・長すぎる・is_read が真偽でない・updated_at が読めない項目は飛ばす
+  assert.equal(sanitizeReadStateChange({ is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }, nowMs), null);
+  assert.equal(sanitizeReadStateChange({ article_id: 'x'.repeat(129), is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }, nowMs), null);
+  assert.equal(sanitizeReadStateChange({ article_id: 'art-1', is_read: 'yes', updated_at: '2026-12-03T10:00:00.000Z' }, nowMs), null);
+  assert.equal(sanitizeReadStateChange({ article_id: 'art-1', is_read: 2, updated_at: '2026-12-03T10:00:00.000Z' }, nowMs), null);
+  assert.equal(sanitizeReadStateChange({ article_id: 'art-1', is_read: true, updated_at: 'not-a-date' }, nowMs), null);
+  assert.equal(sanitizeReadStateChange(null, nowMs), null);
+  assert.equal(sanitizeReadStateChange('art-1', nowMs), null);
+});
+
+test('sanitizeReadStateChange: 24時間以上先の updated_at はサーバー時刻に丸め、それ以内はそのまま', () => {
+  const nowMs = Date.parse('2026-12-04T00:00:00.000Z');
+  const future = sanitizeReadStateChange(
+    { article_id: 'art-1', is_read: true, updated_at: '2026-12-10T00:00:00.000Z' }, nowMs);
+  assert.equal(future.updatedAt, '2026-12-04T00:00:00.000Z');
+  const nearFuture = sanitizeReadStateChange(
+    { article_id: 'art-1', is_read: true, updated_at: '2026-12-04T12:00:00.000Z' }, nowMs);
+  assert.equal(nearFuture.updatedAt, '2026-12-04T12:00:00.000Z');
+});
+
+test('sanitizeReadStateChanges: 配列でない入力は空で、1リクエスト最大200件', () => {
+  const nowMs = Date.parse('2026-12-04T00:00:00.000Z');
+  assert.deepEqual(sanitizeReadStateChanges(undefined, nowMs), []);
+  assert.deepEqual(sanitizeReadStateChanges('x', nowMs), []);
+  const many = [];
+  for (let i = 0; i < 250; i++) {
+    many.push({ article_id: 'art-' + i, is_read: true, updated_at: '2026-12-03T00:00:00.000Z' });
+  }
+  assert.equal(sanitizeReadStateChanges(many, nowMs).length, 200);
+});
+
+test('applyReadStateChanges: LWW で新しい申告だけが勝ち、再送しても変わらない', () => {
+  const received = '2026-12-04T00:00:00.000Z';
+  const stored = [
+    { article_id: 'art-1', is_read: 0, updated_at: '2026-12-03T10:00:00.000Z', received_at: '2026-12-03T10:00:01.000Z' },
+    { article_id: 'art-2', is_read: 1, updated_at: '2026-12-03T11:00:00.000Z', received_at: '2026-12-03T11:00:01.000Z' },
+  ];
+  // 新しい既読化は古い未読に勝ち、新しい未読戻しは古い既読に勝つ
+  const applied = applyReadStateChanges(stored, [
+    { articleId: 'art-1', isRead: 1, updatedAt: '2026-12-03T12:00:00.000Z' },
+    { articleId: 'art-2', isRead: 0, updatedAt: '2026-12-03T12:30:00.000Z' },
+    { articleId: 'art-3', isRead: 1, updatedAt: '2026-12-03T09:00:00.000Z' },
+  ], received);
+  assert.deepEqual(applied, [
+    { article_id: 'art-1', is_read: 1, updated_at: '2026-12-03T12:00:00.000Z', received_at: received },
+    { article_id: 'art-2', is_read: 0, updated_at: '2026-12-03T12:30:00.000Z', received_at: received },
+    { article_id: 'art-3', is_read: 1, updated_at: '2026-12-03T09:00:00.000Z', received_at: received },
+  ]);
+  // 古い申告・同点の申告は保存値が勝つ (received_at も進めない)
+  const stale = applyReadStateChanges(applied, [
+    { articleId: 'art-1', isRead: 0, updatedAt: '2026-12-03T11:00:00.000Z' },
+    { articleId: 'art-2', isRead: 1, updatedAt: '2026-12-03T12:30:00.000Z' },
+  ], '2026-12-05T00:00:00.000Z');
+  assert.deepEqual(stale, applied);
+  assert.deepEqual(applyReadStateChanges(null, null, received), []);
+});
+
+test('planReadStatesPull: 差分は received_at が since より後の行だけ、透かしは最後の行の received_at', () => {
+  const rows = [
+    { article_id: 'art-2', is_read: 0, updated_at: '2026-12-03T11:00:00.000Z', received_at: '2026-12-03T11:00:05.000Z' },
+    { article_id: 'art-1', is_read: 1, updated_at: '2026-12-03T10:00:00.000Z', received_at: '2026-12-03T10:00:05.000Z' },
+    { article_id: 'art-3', is_read: 1, updated_at: '2026-12-03T12:00:00.000Z', received_at: '2026-12-03T12:00:05.000Z' },
+  ];
+  const now = '2026-12-04T00:00:00.000Z';
+  // received_at 昇順に並び替え、since ちょうどの行は含めない
+  assert.deepEqual(planReadStatesPull(rows, '2026-12-03T10:00:05.000Z', now), {
+    states: [
+      { article_id: 'art-2', is_read: false, updated_at: '2026-12-03T11:00:00.000Z' },
+      { article_id: 'art-3', is_read: true, updated_at: '2026-12-03T12:00:00.000Z' },
+    ],
+    watermark: '2026-12-03T12:00:05.000Z',
+    full: false,
+  });
+  // 差分が無ければ透かしはサーバー現在時刻
+  assert.deepEqual(planReadStatesPull(rows, '2026-12-03T12:00:05.000Z', now), {
+    states: [], watermark: now, full: false,
+  });
+});
+
+test('planReadStatesPull: since が無い・読めない・180日より古い場合は full で全行', () => {
+  const rows = [
+    { article_id: 'art-1', is_read: 1, updated_at: '2026-12-03T10:00:00.000Z', received_at: '2026-12-03T10:00:05.000Z' },
+  ];
+  const now = '2026-12-04T00:00:00.000Z';
+  [null, '', 'not-a-date', '2026-05-01T00:00:00.000Z'].forEach((since) => {
+    const plan = planReadStatesPull(rows, since, now);
+    assert.equal(plan.full, true);
+    assert.equal(plan.states.length, 1);
+    assert.equal(plan.watermark, '2026-12-03T10:00:05.000Z');
+  });
+  // 行が無ければ full でも透かしはサーバー現在時刻
+  assert.deepEqual(planReadStatesPull([], null, now), { states: [], watermark: now, full: true });
+});
+
+test('planReadStatesPull: 上限500件で打ち切り、透かしを進めて残りを次回に回す', () => {
+  const rows = [];
+  for (let i = 0; i < 600; i++) {
+    const ts = new Date(Date.parse('2026-12-03T00:00:00.000Z') + i * 1000).toISOString();
+    rows.push({ article_id: 'art-' + i, is_read: 1, updated_at: ts, received_at: ts });
+  }
+  const now = '2026-12-04T00:00:00.000Z';
+  const first = planReadStatesPull(rows, null, now);
+  assert.equal(first.full, true);
+  assert.equal(first.states.length, 500);
+  assert.equal(first.watermark, rows[499].received_at);
+  const rest = planReadStatesPull(rows, first.watermark, now);
+  assert.equal(rest.full, false);
+  assert.equal(rest.states.length, 100);
+  assert.equal(rest.states[0].article_id, 'art-500');
+});
+
+test('handleSyncReadStates: read_states タブを遅延作成し、push した状態が pull で返る', () => {
+  const ss = new FakeSpreadsheet({});
+  const restore = installSpreadsheet(ss);
+  try {
+    const now = '2026-12-04T00:00:00.000Z';
+    const pushed = handleSyncReadStates({
+      changes: [
+        { article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' },
+        { article_id: 'art-2', is_read: 0, updated_at: '2026-12-03T11:00:00.000Z' },
+        { article_id: 'art-bad', is_read: 'yes', updated_at: '2026-12-03T11:00:00.000Z' },
+      ],
+      since: null,
+    }, now);
+    // タブが作られ、不正な項目だけが落ちて2行保存される
+    assert.deepEqual(ss.sheets['read_states'].rows, [
+      READ_STATES_HEADERS_ROW,
+      ['art-1', 1, '2026-12-03T10:00:00.000Z', now],
+      ['art-2', 0, '2026-12-03T11:00:00.000Z', now],
+    ]);
+    // 初回 (since なし) は full で全件が返り、is_read は真偽値
+    assert.deepEqual(pushed, {
+      ok: true,
+      states: [
+        { article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' },
+        { article_id: 'art-2', is_read: false, updated_at: '2026-12-03T11:00:00.000Z' },
+      ],
+      watermark: now,
+      full: true,
+    });
+    // 別の端末: 透かし以降の差分だけを受け取る
+    const second = handleSyncReadStates({
+      changes: [{ article_id: 'art-1', is_read: false, updated_at: '2026-12-04T01:00:00.000Z' }],
+      since: pushed.watermark,
+    }, '2026-12-04T02:00:00.000Z');
+    assert.deepEqual(second, {
+      ok: true,
+      states: [{ article_id: 'art-1', is_read: false, updated_at: '2026-12-04T01:00:00.000Z' }],
+      watermark: '2026-12-04T02:00:00.000Z',
+      full: false,
+    });
+    // 古い申告は LWW で負け、保存値は変わらない
+    const stale = handleSyncReadStates({
+      changes: [{ article_id: 'art-1', is_read: true, updated_at: '2026-12-03T00:00:00.000Z' }],
+      since: second.watermark,
+    }, '2026-12-04T03:00:00.000Z');
+    assert.deepEqual(stale.states, []);
+    assert.deepEqual(ss.sheets['read_states'].rows[1],
+      ['art-1', 0, '2026-12-04T01:00:00.000Z', '2026-12-04T02:00:00.000Z']);
+  } finally { restore(); }
+});
+
+test('doPost sync_read_states: オーナーは実行でき、readonly は forbidden、無セッションは unauthorized', () => {
+  const ss = new FakeSpreadsheet({});
+  const restore = installSpreadsheet(ss);
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    assert.deepEqual(post({ action: 'sync_read_states', changes: [] }), { ok: false, error: 'unauthorized' });
+    const readonly = issueSession('readonly');
+    assert.deepEqual(
+      post({ action: 'sync_read_states', sessionToken: readonly.sessionToken, changes: [] }),
+      { ok: false, error: 'forbidden' }
+    );
+    assert.equal(ss.sheets['read_states'], undefined);
+    const owner = issueSession('owner');
+    const synced = post({
+      action: 'sync_read_states',
+      sessionToken: owner.sessionToken,
+      changes: [{ article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }],
+      since: null,
+    });
+    assert.equal(synced.ok, true);
+    assert.equal(synced.full, true);
+    assert.deepEqual(synced.states, [{ article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }]);
+    assert.equal(typeof synced.watermark, 'string');
+  } finally { restore(); }
+});
+
+test('planReadStatesPrune: 180日超の行だけを対象にし、updated_at が読めない行は残す', () => {
+  const now = '2026-12-04T00:00:00.000Z'; // 180日前 = 2026-06-07T00:00:00.000Z
+  const rows = [
+    { article_id: 'art-0', updated_at: '2026-06-01T00:00:00.000Z' },
+    { article_id: 'art-1', updated_at: '2026-06-06T23:59:59.000Z' },
+    { article_id: 'art-2', updated_at: '2026-06-07T00:00:00.000Z' },
+    { article_id: 'art-3', updated_at: '2026-12-01T00:00:00.000Z' },
+    { article_id: 'art-4', updated_at: 'bad' },
+  ];
+  assert.deepEqual(planReadStatesPrune(rows, now), [0, 1]);
+});
+
+test('pruneOldReadStates: 180日超の既読状態だけを間引く', () => {
+  const ss = new FakeSpreadsheet({
+    read_states: [READ_STATES_HEADERS_ROW,
+      ['art-0', 1, '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:01.000Z'],
+      ['art-1', 0, '2026-11-30T00:00:00.000Z', '2026-11-30T00:00:01.000Z'],
+    ],
+  });
+  const restore = installSpreadsheet(ss);
+  try {
+    assert.deepEqual(pruneOldReadStates('2026-12-04T00:00:00.000Z'), { ok: true, pruned: 1 });
+    assert.deepEqual(ss.sheets['read_states'].rows.map((r) => r[0]), ['article_id', 'art-1']);
+    assert.deepEqual(pruneOldReadStates('2026-12-04T01:00:00.000Z'), { ok: true, pruned: 0 });
+    // read_states タブが無い場合は何もしない
+    const ss2 = new FakeSpreadsheet({});
+    const restore2 = installSpreadsheet(ss2);
+    try {
+      assert.deepEqual(pruneOldReadStates('2026-12-04T00:00:00.000Z'), { ok: true, pruned: 0 });
+    } finally { restore2(); }
+  } finally { restore(); }
+});
+
+test('maybePruneOldEvents: 既読状態の掃除も同じ7日ゲートに相乗りする', () => {
+  const ss = new FakeSpreadsheet({
+    events: [EVENTS_HEADERS_ROW,
+      ['2026-11-10T00:00:00.000Z', 'feed_view', 'feed-a', 'A', '', '', ''],
+    ],
+    read_states: [READ_STATES_HEADERS_ROW,
+      ['art-0', 1, '2026-05-01T00:00:00.000Z', '2026-05-01T00:00:01.000Z'],
+      ['art-1', 1, '2026-11-16T00:00:00.000Z', '2026-11-16T00:00:01.000Z'],
+    ],
+  });
+  const props = fakePropertiesService({ SPREADSHEET_ID: 'fake-spreadsheet-id' });
+  const restore = installGasGlobals({
+    SpreadsheetApp: { openById: () => ss },
+    PropertiesService: props.service,
+    Utilities: fakeUtilities,
+  });
+  try {
+    const t0 = Date.parse('2026-11-17T00:00:00.000Z');
+    assert.equal(maybePruneOldEvents(t0), true);
+    // 180日超の既読状態が間引かれている
+    assert.deepEqual(ss.sheets['read_states'].rows.map((r) => r[0]), ['article_id', 'art-1']);
+    // ゲートが閉じている間は走らない
+    assert.equal(maybePruneOldEvents(t0 + 60 * 60 * 1000), false);
   } finally { restore(); }
 });
