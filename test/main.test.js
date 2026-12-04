@@ -20,6 +20,7 @@ import {
   prunePlan,
   filterArticles,
   buildListPayload,
+  audioTriggerConfig,
   selectFetchTargets,
   youtubeChannelIdFromUrl,
   youtubeFeedUrlFromChannelId,
@@ -1672,6 +1673,69 @@ test('buildListPayload: scope=stars では記事が id とスター状態だけ�
     // scope 無し・未知の scope は全項目のまま。
     assert.ok('summary' in buildListPayload({}).articles[0]);
     assert.ok('summary' in buildListPayload({ scope: 'other' }).articles[0]);
+  } finally {
+    delete globalThis.PropertiesService;
+    delete globalThis.SpreadsheetApp;
+  }
+});
+
+test('audioTriggerConfig: 宛先とトークンが揃ったときだけ配布形を返す', () => {
+  assert.deepEqual(
+    audioTriggerConfig('https://ze.example', 'token-1'),
+    { baseUrl: 'https://ze.example', token: 'token-1' }
+  );
+  // 末尾スラッシュと空白は落とす。
+  assert.deepEqual(
+    audioTriggerConfig(' https://ze.example/ ', ' token-1 '),
+    { baseUrl: 'https://ze.example', token: 'token-1' }
+  );
+  // どちらか欠けたら null (応答に含めない)。
+  assert.equal(audioTriggerConfig('', 'token-1'), null);
+  assert.equal(audioTriggerConfig('https://ze.example', ''), null);
+  assert.equal(audioTriggerConfig(null, null), null);
+  assert.equal(audioTriggerConfig(undefined, undefined), null);
+});
+
+test('buildListPayload: 音声抽出の依頼設定はオーナー指定のときだけ含まれる', () => {
+  const tables = {
+    feeds: [
+      ['id', 'title', 'url', 'category', 'etag', 'last_modified', 'last_fetched_at', 'last_status', 'last_error'],
+      ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', ''],
+    ],
+    articles: [
+      ['id', 'feed_id', 'title', 'link', 'published_at', 'fetched_at', 'summary', 'author'],
+      ['a1', 'zenn', '記事1', 'https://example.com/1', '2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z', '要約1', '著者1'],
+    ],
+  };
+  const ss = {
+    getSheetByName(name) {
+      const values = tables[name];
+      if (!values) return null;
+      return { getDataRange: () => ({ getValues: () => values }) };
+    },
+  };
+  const props = {
+    SPREADSHEET_ID: 'fake-id',
+    A_ZE_GS_BASE_URL: 'https://ze.example',
+    A_ZE_GS_TOKEN: 'token-1',
+  };
+  globalThis.PropertiesService = {
+    getScriptProperties: () => ({ getProperty: (k) => (k in props ? props[k] : null) }),
+  };
+  globalThis.SpreadsheetApp = { openById: () => ss };
+  try {
+    // オーナー (includeAudioTrigger) では設定が含まれる。
+    const owner = buildListPayload({}, { includeAudioTrigger: true });
+    assert.deepEqual(owner.audioTrigger, { baseUrl: 'https://ze.example', token: 'token-1' });
+    // 読み取り専用 (フラグなし・false) では、プロパティがあっても出さない。
+    assert.ok(!('audioTrigger' in buildListPayload({})));
+    assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: false })));
+    // プロパティ未設定なら、オーナーでも含めない。
+    delete props.A_ZE_GS_TOKEN;
+    assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: true })));
+    delete props.A_ZE_GS_BASE_URL;
+    props.A_ZE_GS_TOKEN = 'token-1';
+    assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: true })));
   } finally {
     delete globalThis.PropertiesService;
     delete globalThis.SpreadsheetApp;
