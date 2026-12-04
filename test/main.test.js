@@ -60,8 +60,6 @@ import {
   normalizePruneExempt,
   pruneExemptOf,
   computeStarredArticleIds,
-  planStarredAudioTriggers,
-  fireYouTubeAudioTriggers,
   escapeXml,
   videoIdFromLink,
   toRfc822,
@@ -2677,8 +2675,8 @@ test('fetchFeeds: タイトルが入っていれば channels.list を呼ばず�
 
 // ============================================================
 // 音声ストリーム URL の配布 (ogp 方式): ze が公開する
-// audio-urls.json の新鮮なエントリだけを ?rss= の enclosure にし、
-// 毎時巡回では各フィードの最新3本ぶん抽出トリガーを発火する。
+// audio-urls.json の新鮮なエントリだけを ?rss= の enclosure にする。
+// 抽出の依頼 (yt-audio) はクライアント側が出す。
 // ============================================================
 
 test('parseAudioUrlsMap: 形の合うエントリだけを残し、不正な入力は空マップ', () => {
@@ -3201,30 +3199,32 @@ function fetchAudioEnv({ props = {}, feedsRows, articlesRows = [], responder }) 
   return { ss, restore };
 }
 
-test('fetchFeeds: 抽出トリガーは各フィードの最新3本に発火する', () => {
+test('fetchFeeds: チャンネルの動画を取り込み、音声抽出は依頼しない', () => {
+  // 音声抽出 (yt-audio) の依頼はクライアント側へ移した。巡回は
+  // 記事の取り込みだけを行い、a.ze.gs の yt-audio を叩かない。
   const items = [];
   for (let i = 1; i <= 12; i++) {
     items.push(['vidT' + String(i).padStart(5, '0'), '2026-11-' + String(i).padStart(2, '0') + 'T00:00:00Z']);
   }
   const body = playlistBodyWith(items);
+  const requestedUrls = [];
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
-    responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
+    responder: (url) => {
+      requestedUrls.push(String(url));
+      return { getResponseCode: () => 200, getContentText: () => body };
+    },
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId, token) => { calls.push([videoId, token]); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 12);
-    assert.equal(calls.length, 3);
-    assert.equal(calls[0][0], 'vidT00012');
-    assert.ok(!calls.some(([id]) => id === 'vidT00009' || id === 'vidT00001'));
-    assert.ok(calls.every(([, token]) => token === 'fake-ze-token'));
+    assert.ok(requestedUrls.length > 0);
+    assert.ok(!requestedUrls.some((url) => url.includes('/yt-audio/')));
   } finally { restore(); }
 });
 
-test('fetchFeeds: 抽出トリガーは新着でなくても発火する (既存動画も対象)', () => {
+test('fetchFeeds: 既存動画は再追加されない', () => {
   const existingRows = [1, 2, 3].map((i) => {
     const vid = 'vidOld0000' + i;
     return [articleId('yt-x', vid), 'yt-x', '既存動画' + i, 'https://www.youtube.com/watch?v=' + vid,
@@ -3236,68 +3236,34 @@ test('fetchFeeds: 抽出トリガーは新着でなくても発火する (既存
     ['vidOld00003', '2026-11-13T00:00:00Z'],
   ]);
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
     articlesRows: existingRows,
     responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 0);
-    assert.deepEqual(calls, ['vidOld00003', 'vidOld00002', 'vidOld00001']);
   } finally { restore(); }
 });
 
-test('fetchFeeds: 公開から時間が経った動画でも最新3本は抽出トリガーが発火する (期間制限なし)', () => {
+test('fetchFeeds: 公開から時間が経った動画も取り込む (期間制限なし)', () => {
   const body = playlistBodyWith([
     ['vidStale001', '2026-08-01T00:00:00Z'],
     ['vidStale002', '2026-08-02T00:00:00Z'],
   ]);
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
     responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
-    assert.equal(result.added, 2); // 記事の取り込み自体は行われる
-    // 旧来の30日制限は廃止した。古くても新しい順に発火する。
-    assert.deepEqual(calls, ['vidStale002', 'vidStale001']);
+    assert.equal(result.added, 2);
   } finally { restore(); }
 });
 
-test('fetchFeeds: 抽出トリガーはフィードをまたいだ重複を除いて発火する', () => {
-  const rowA = ['yt-a', 'チャンネルA', 'https://www.youtube.com/channel/UCaaaaaaaaaaA', '', '', '', '', '', '', '', '', 'recent', 3, 90, 'read', 'on'];
-  const rowB = ['yt-b', 'チャンネルB', 'https://www.youtube.com/channel/UCbbbbbbbbbbB', '', '', '', '', '', '', '', '', 'recent', 3, 90, 'read', 'on'];
-  const bodyA = playlistBodyWith([
-    ['vidShared01', '2026-11-10T00:00:00Z'],
-    ['vidOnlyA001', '2026-11-09T00:00:00Z'],
-  ]);
-  const bodyB = playlistBodyWith([
-    ['vidShared01', '2026-11-10T00:00:00Z'],
-    ['vidOnlyB001', '2026-11-08T00:00:00Z'],
-  ]);
-  const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
-    feedsRows: [rowA, rowB],
-    responder: (url) => ({
-      getResponseCode: () => 200,
-      getContentText: () => (String(url).includes('playlistId=UUaaaaaaaaaaA') ? bodyA : bodyB),
-    }),
-  });
-  const calls = [];
-  try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
-    assert.equal(result.ok, true);
-    assert.deepEqual(calls, ['vidShared01', 'vidOnlyA001', 'vidOnlyB001']);
-  } finally { restore(); }
-});
-
-test('fetchFeeds: 常時対応チャンネルは30日超でも取得できた全件に発火する', () => {
+test('fetchFeeds: 全件モードのチャンネルは古い動画も含めて全件取り込む', () => {
   const rowSpecial = ['yt-special', '藤原史和 川口を歩くQAエンジニア', 'https://www.youtube.com/channel/UCbiDZXbr391oT_vsRiqwPFg', '', '', '', '', '', '', '', '', 'all', '', '', 'read', 'on'];
   const items = [];
   for (let i = 1; i <= 12; i++) {
@@ -3306,22 +3272,17 @@ test('fetchFeeds: 常時対応チャンネルは30日超でも取得できた全
   }
   const body = playlistBodyWith(items);
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [rowSpecial],
     responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 12);
-    assert.equal(calls.length, 12); // 3本上限も30日制限も付けない
   } finally { restore(); }
 });
 
-test('fetchFeeds: 音楽ジャンルのフィードでも特別扱いはなく、通常と同じ新しい順3本だけ発火する', () => {
-  // 旧来の音楽ジャンル特別ルール (期間なし・20本) は廃止した。
-  // ジャンルが「音楽」でも通常チャンネルと同じく新しい順3本だけ。
+test('fetchFeeds: 音楽ジャンルのフィードも特別扱いなく取り込む', () => {
   const rowMusic = ['yt-music', '音楽チャンネル', 'https://www.youtube.com/channel/UCmusicchanneL1', '音楽', '', '', '', '', '', '', '', 'recent', 3, 90, 'read', 'on'];
   const items = [];
   for (let i = 1; i <= 15; i++) {
@@ -3332,17 +3293,13 @@ test('fetchFeeds: 音楽ジャンルのフィードでも特別扱いはなく�
   }
   const body = playlistBodyWith(items);
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [rowMusic],
     responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
-    assert.equal(result.added, 15); // 記事の取り込み自体は行われる
-    // 最新は 2025-03-15 (i=15)、続いて 2025-02-15、2025-01-15。
-    assert.deepEqual(calls, ['vidMu00015', 'vidMu00014', 'vidMu00013']);
+    assert.equal(result.added, 15);
   } finally { restore(); }
 });
 
@@ -3517,9 +3474,8 @@ test('fetchFeeds: プレイリストの削除候補が上限を超えたら削�
   } finally { restore(); }
 });
 
-test('fetchFeeds: プレイリストの記事は古くても全件に抽出トリガーが発火する (全件クラス)', () => {
+test('fetchFeeds: プレイリストの記事は古くても全件取り込む (全件クラス)', () => {
   const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [PL_FEED_ROW],
     responder: () => ({
       getResponseCode: () => 200,
@@ -3531,11 +3487,10 @@ test('fetchFeeds: プレイリストの記事は古くても全件に抽出ト�
       ]),
     }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
-    assert.deepEqual(calls, ['vidPlOld001', 'vidPlOld002', 'vidPlOld003', 'vidPlOld004']);
+    assert.equal(result.added, 4);
   } finally { restore(); }
 });
 
@@ -3656,7 +3611,7 @@ function durationsBody(map) {
   });
 }
 
-test('fetchFeeds: チャンネル取り込みで長さを保存し、90秒未満は発火対象から数えない', () => {
+test('fetchFeeds: チャンネル取り込みで長さを保存する', () => {
   const body = playlistBodyWith([
     ['vidDuraNew1', '2026-11-14T00:00:00Z'],
     ['vidDuraShrt', '2026-11-13T00:00:00Z'],
@@ -3664,7 +3619,6 @@ test('fetchFeeds: チャンネル取り込みで長さを保存し、90秒未満
     ['vidDuraOld2', '2026-11-11T00:00:00Z'],
   ]);
   const { ss, restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
     responder: (url) => ({
       getResponseCode: () => 200,
@@ -3673,9 +3627,8 @@ test('fetchFeeds: チャンネル取り込みで長さを保存し、90秒未満
         : body),
     }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 4);
     // duration_sec 列が遅延追加され、長さが秒で保存される
@@ -3686,8 +3639,6 @@ test('fetchFeeds: チャンネル取り込みで長さを保存し、90秒未満
     rows.slice(1).forEach((r) => { byLink[r[3]] = r[durIdx]; });
     assert.equal(byLink['https://www.youtube.com/watch?v=vidDuraShrt'], 30);
     assert.equal(byLink['https://www.youtube.com/watch?v=vidDuraNew1'], 190);
-    // 短尺 (30秒) は数えず、次の動画が繰り上がって3本発火する
-    assert.deepEqual(calls, ['vidDuraNew1', 'vidDuraOld1', 'vidDuraOld2']);
   } finally { restore(); }
 });
 
@@ -3696,7 +3647,6 @@ test('fetchFeeds: 既存記事の長さは再追加されなくても埋め戻�
     '2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z', '', 'YT チャンネル'];
   const body = playlistBodyWith([['vidBackfil1', '2026-11-14T00:00:00Z']]);
   const { ss, restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
     articlesRows: [existing],
     responder: (url) => ({
@@ -3706,166 +3656,37 @@ test('fetchFeeds: 既存記事の長さは再追加されなくても埋め戻�
         : body),
     }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 0); // 既存なので再追加はされない
     const rows = ss.sheets['articles'].rows;
     const durIdx = rows[0].indexOf('duration_sec');
     assert.ok(durIdx >= 0);
     assert.equal(rows[1][durIdx], 240);
-    assert.deepEqual(calls, ['vidBackfil1']);
   } finally { restore(); }
 });
 
-test('fetchFeeds: 長さの取得に失敗しても取り込みは進み、発火は通常の新しい順3本に倒れる (fail-open)', () => {
+test('fetchFeeds: 長さの取得に失敗しても取り込みは進む (fail-open)', () => {
   const body = playlistBodyWith([
     ['vidFailNew1', '2026-11-14T00:00:00Z'],
     ['vidFailShrt', '2026-11-13T00:00:00Z'],
     ['vidFailOld1', '2026-11-12T00:00:00Z'],
   ]);
   const { ss, restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
     feedsRows: [YT_FEED_ROW_X],
     responder: (url) => (String(url).includes('v3/videos?')
       ? { getResponseCode: () => 500, getContentText: () => '{}' }
       : { getResponseCode: () => 200, getContentText: () => body }),
   });
-  const calls = [];
   try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
+    const result = fetchFeeds();
     assert.equal(result.ok, true);
     assert.equal(result.added, 3);
-    // 長さ不明のため短尺らしい動画も含めて新しい順3本が発火する
-    assert.deepEqual(calls, ['vidFailNew1', 'vidFailShrt', 'vidFailOld1']);
     const rows = ss.sheets['articles'].rows;
     const durIdx = rows[0].indexOf('duration_sec');
     assert.ok(durIdx >= 0);
     assert.ok(rows.slice(1).every((r) => r[durIdx] === '' || r[durIdx] === undefined));
-  } finally { restore(); }
-});
-
-test('fetchFeeds: A_ZE_GS_TOKEN 未設定なら抽出トリガーは発火しない (エラーにもしない)', () => {
-  const body = playlistBodyWith([['vidNew12345', '2026-11-14T00:00:00Z']]);
-  const { restore } = fetchAudioEnv({
-    // A_ZE_GS_TOKEN は渡さない
-    feedsRows: [YT_FEED_ROW_X],
-    responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
-  });
-  const calls = [];
-  try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
-    assert.equal(result.ok, true);
-    assert.equal(result.added, 1);
-    assert.deepEqual(calls, []);
-  } finally { restore(); }
-});
-
-test('fetchFeeds: 抽出トリガーが例外を投げても巡回は成功する', () => {
-  const body = playlistBodyWith([['vidNew12345', '2026-11-14T00:00:00Z']]);
-  const { ss, restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
-    feedsRows: [YT_FEED_ROW_X],
-    responder: () => ({ getResponseCode: () => 200, getContentText: () => body }),
-  });
-  try {
-    const result = fetchFeeds(() => { throw new Error('ze unreachable'); });
-    assert.equal(result.ok, true);
-    assert.equal(result.added, 1);
-    const row = ss.sheets['feeds'].rows[1];
-    assert.equal(row[7], '200');
-    assert.equal(row[8], '');
-  } finally { restore(); }
-});
-
-test('fetchFeeds: 既定の抽出トリガーは自宅サーバーの公開ホストの yt-audio/<videoId> をトークンヘッダー付きで叩く', () => {
-  const body = playlistBodyWith([['vidNew12345', '2026-11-14T00:00:00Z']]);
-  const requests = [];
-  const { restore } = fetchAudioEnv({
-    props: { A_ZE_GS_TOKEN: 'fake-ze-token' },
-    feedsRows: [YT_FEED_ROW_X],
-    responder: (url, params) => {
-      requests.push([String(url), params]);
-      if (String(url).startsWith('https://a.ze.gs/')) {
-        return { getResponseCode: () => 200, getContentText: () => '' };
-      }
-      return { getResponseCode: () => 200, getContentText: () => body };
-    },
-  });
-  try {
-    const result = fetchFeeds();
-    assert.equal(result.ok, true);
-    assert.equal(result.added, 1);
-    const triggerReq = requests.find(([url]) => url.startsWith('https://a.ze.gs/'));
-    assert.ok(triggerReq, '自宅サーバーの公開ホストへのリクエストがある');
-    assert.equal(triggerReq[0], 'https://a.ze.gs/yt-audio/vidNew12345');
-    assert.equal(triggerReq[1].headers['X-Api-Token'], 'fake-ze-token');
-    assert.equal(triggerReq[1].muteHttpExceptions, true);
-  } finally { restore(); }
-});
-
-test('fireYouTubeAudioTriggers: 1回の巡回で最大200件まで (全体キャップ)', () => {
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
-  });
-  const planned = [];
-  for (let i = 0; i < 240; i++) planned.push('vid' + i);
-  let count = 0;
-  try {
-    const fired = fireYouTubeAudioTriggers(null, () => { count++; }, undefined, planned);
-    assert.equal(fired, 200);
-    assert.equal(count, 200);
-  } finally { restore(); }
-});
-
-test('fireYouTubeAudioTriggers: キャップでは計画の先頭から順に打ち切る', () => {
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
-  });
-  const planned = [];
-  for (let i = 0; i < 210; i++) planned.push('vid' + i);
-  const firedIds = [];
-  try {
-    const fired = fireYouTubeAudioTriggers(null, (videoId) => { firedIds.push(videoId); }, undefined, planned);
-    assert.equal(fired, 200);
-    assert.deepEqual(firedIds, planned.slice(0, 200));
-  } finally { restore(); }
-});
-
-test('fireYouTubeAudioTriggers: 計画 (plannedIds) が無ければ発火しない', () => {
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
-  });
-  let count = 0;
-  try {
-    const fired = fireYouTubeAudioTriggers(null, () => { count++; });
-    assert.equal(fired, 0);
-    assert.equal(count, 0);
-  } finally { restore(); }
-});
-
-test('fireYouTubeAudioTriggers: ベース URL が未設定ならトークンがあっても差し込み口は呼ばれない', () => {
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token' }).service,
-  });
-  let called = 0;
-  try {
-    const fired = fireYouTubeAudioTriggers(null, () => { called++; }, undefined, ['vidNew12345']);
-    assert.equal(fired, 0);
-    assert.equal(called, 0);
-  } finally { restore(); }
-});
-
-test('fireYouTubeAudioTriggers: トークンが無ければ差し込み口も呼ばれない', () => {
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({}).service,
-  });
-  let called = 0;
-  try {
-    const fired = fireYouTubeAudioTriggers(null, () => { called++; }, undefined, ['vidNew12345']);
-    assert.equal(fired, 0);
-    assert.equal(called, 0);
   } finally { restore(); }
 });
 
@@ -4690,150 +4511,43 @@ test('computeStarredArticleIds: 非YouTubeの記事は対象外、未知のオ�
   assert.deepEqual(Object.keys(starred), ['y1']);
 });
 
-test('planStarredAudioTriggers: 手動 on を先頭に寄せ、続いてデフォルト (off除く) をフィード順に並べる', () => {
-  const articles = [
-    starArticle('m1', 'yt-pl', 'vidMu00001', '2024-05-01T00:00:00.000Z'),
-    starArticle('v1', 'yt-n', 'vidNv00001', '2026-11-14T00:00:00.000Z', 'off'),
-    starArticle('v2', 'yt-n', 'vidNv00002', '2026-11-13T00:00:00.000Z'),
-    starArticle('v3', 'yt-n', 'vidNv00003', '2026-11-12T00:00:00.000Z'),
-    starArticle('v4', 'yt-n', 'vidNv00004', '2026-11-11T00:00:00.000Z'),
-    starArticle('v5', 'yt-n', 'vidNv00005', '2026-11-10T00:00:00.000Z', 'on'),
-    starArticle('vOld', 'yt-n', 'vidNv00006', '2026-08-01T00:00:00.000Z', 'on'),
-  ];
-  const planned = planStarredAudioTriggers([STAR_FEED_PLAYLIST, STAR_FEED_NORMAL], articles);
-  // 手動 on (新しい順: v5 → vOld) が全体の先頭。その後にデフォルト分を
-  // フィード順に並べる (プレイリストのデフォルト (全件クラス) → 通常の
-  // デフォルト。v1 は off で除く)。v4 はどちらにも入らない。
-  assert.deepEqual(planned, ['vidNv00005', 'vidNv00006', 'vidMu00001', 'vidNv00002', 'vidNv00003']);
-});
-
-test('planStarredAudioTriggers + fire: 143本規模の計画は上限200に収まり全件が発火対象になる', () => {
-  // 構成: プレイリスト4フィード×20本 (all 設定) + 通常21フィード×3本 (recent 設定) = 143本。
-  // 旧上限100では後順位フィードが締め出されていた。
-  const feeds = [];
-  const articles = [];
-  for (let f = 0; f < 4; f++) {
-    const feedId = 'yt-cap-p' + f;
-    feeds.push({ id: feedId, title: 'プレイリスト' + f, url: 'https://www.youtube.com/playlist?list=PLcaplist' + f + 'abcdefghij00', category: '', star_mode: 'all' });
-    for (let i = 0; i < 20; i++) {
-      const d = new Date(Date.parse('2024-12-31T00:00:00.000Z') - i * 24 * 60 * 60 * 1000).toISOString();
-      articles.push(starArticle(feedId + '-a' + i, feedId, 'vidCM' + f + '_' + String(i).padStart(2, '0'), d));
-    }
-  }
-  for (let f = 0; f < 21; f++) {
-    const feedId = 'yt-cap-n' + f;
-    feeds.push({ id: feedId, title: '通常' + f, url: 'https://www.youtube.com/channel/UCcapnormal' + f + 'abcdefghij', category: '', star_mode: 'recent' });
-    for (let i = 0; i < 3; i++) {
-      const d = new Date(STAR_NOW - (i + 1) * 24 * 60 * 60 * 1000).toISOString();
-      articles.push(starArticle(feedId + '-a' + i, feedId, 'vidCN' + f + '_' + i, d));
-    }
-  }
-  const planned = planStarredAudioTriggers(feeds, articles);
-  assert.equal(planned.length, 143);
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
-  });
-  let count = 0;
-  try {
-    const fired = fireYouTubeAudioTriggers(null, () => { count++; }, STAR_NOW, planned);
-    assert.equal(fired, 143);
-    assert.equal(count, 143);
-  } finally { restore(); }
-});
-
-test('planStarredAudioTriggers + fire: 上限超過時は手動スターが残り、デフォルト分が末尾から切れる', () => {
-  // プレイリスト11フィード×20本 (all 設定) = デフォルト220本に、
-  // 最後尾フィードの手動 on 1本を加えた221本の計画。上限200で
-  // 切られても、手動分は先頭に寄せてあるため必ず残る。
-  const feeds = [];
-  const articles = [];
-  for (let f = 0; f < 11; f++) {
-    const feedId = 'yt-pri-p' + f;
-    feeds.push({ id: feedId, title: 'プレイリスト' + f, url: 'https://www.youtube.com/playlist?list=PLprilist' + f + 'abcdefghij00', category: '', star_mode: 'all' });
-    for (let i = 0; i < 20; i++) {
-      const d = new Date(Date.parse('2024-12-31T00:00:00.000Z') - i * 24 * 60 * 60 * 1000).toISOString();
-      articles.push(starArticle(feedId + '-a' + i, feedId, 'vidPM' + f + '_' + String(i).padStart(2, '0'), d));
-    }
-  }
-  const lastFeed = { id: 'yt-pri-last', title: '最後尾', url: 'https://www.youtube.com/channel/UCprilastchannel00', category: '' };
-  feeds.push(lastFeed);
-  articles.push(starArticle('last-manual', 'yt-pri-last', 'vidPriManual1', '2023-01-01T00:00:00.000Z', 'on'));
-  const planned = planStarredAudioTriggers(feeds, articles);
-  assert.equal(planned.length, 221);
-  assert.equal(planned[0], 'vidPriManual1');
-  const restore = installGasGlobals({
-    PropertiesService: fakePropertiesService({ A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs' }).service,
-  });
-  const firedIds = [];
-  try {
-    const fired = fireYouTubeAudioTriggers(null, (videoId) => { firedIds.push(videoId); }, STAR_NOW, planned);
-    assert.equal(fired, 200);
-    assert.equal(firedIds.length, 200);
-    // 手動スターは発火対象に残り、切れたのは末尾のデフォルト分だけ
-    assert.ok(firedIds.includes('vidPriManual1'));
-    assert.deepEqual(firedIds, planned.slice(0, 200));
-    assert.ok(!firedIds.includes(planned[220]));
-  } finally { restore(); }
-});
-
-test('handleSetStar: on で star_override 列を遅延追加して保存し、その場で抽出を依頼する', () => {
+test('handleSetStar: on で star_override 列を遅延追加して保存する', () => {
   const ss = new FakeSpreadsheet({
     articles: [ARTICLE_HEADERS_ROW,
       ['art-1', 'yt-x', '動画1', 'https://www.youtube.com/watch?v=vidStar0001', '2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z', '', ''],
     ],
   });
-  const restore = installSpreadsheet(ss, { A_ZE_GS_TOKEN: 'fake-ze-token' });
-  const calls = [];
+  const restore = installSpreadsheet(ss);
   try {
-    const result = handleSetStar({ id: 'art-1', on: true }, (videoId, token) => { calls.push([videoId, token]); });
+    const result = handleSetStar({ id: 'art-1', on: true });
     assert.deepEqual(result, { ok: true, id: 'art-1', star_state: 'on', starred: true });
     // 列が無かったのでヘッダーへ追加され、その行のセルに on が入る
     assert.equal(ss.sheets['articles'].rows[0][8], 'star_override');
     assert.equal(ss.sheets['articles'].rows[1][8], 'on');
     // 既存の列は壊れていない
     assert.equal(ss.sheets['articles'].rows[1][2], '動画1');
-    // 即時投入は1回だけ、動画IDとトークンが渡る
-    assert.deepEqual(calls, [['vidStar0001', 'fake-ze-token']]);
   } finally { restore(); }
 });
 
-test('handleSetStar: off は依頼せず、既存の列は再利用し、未知IDは not_found で無変更', () => {
+test('handleSetStar: off で保存し、既存の列は再利用し、未知IDは not_found で無変更', () => {
   const ss = new FakeSpreadsheet({
     articles: [ARTICLE_HEADERS_ROW_STAR,
       ['art-1', 'yt-x', '動画1', 'https://www.youtube.com/watch?v=vidStar0001', '2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z', '', '', 'on'],
     ],
   });
-  const restore = installSpreadsheet(ss, { A_ZE_GS_TOKEN: 'fake-ze-token' });
-  const calls = [];
+  const restore = installSpreadsheet(ss);
   try {
-    const result = handleSetStar({ id: 'art-1', on: false }, (videoId) => { calls.push(videoId); });
+    const result = handleSetStar({ id: 'art-1', on: false });
     assert.deepEqual(result, { ok: true, id: 'art-1', star_state: 'off', starred: false });
     assert.equal(ss.sheets['articles'].rows[1][8], 'off');
     // ヘッダーは増えない (既存列の再利用)
     assert.equal(ss.sheets['articles'].rows[0].length, 9);
-    assert.deepEqual(calls, []);
     // 未知の ID は not_found で、シートは変わらない
     const before = JSON.stringify(ss.sheets['articles'].rows);
     assert.deepEqual(handleSetStar({ id: 'nope', on: true }), { ok: false, error: 'not_found' });
     assert.equal(JSON.stringify(ss.sheets['articles'].rows), before);
     // ID が無ければ invalid
     assert.equal(handleSetStar({ on: true }).error, 'invalid');
-  } finally { restore(); }
-});
-
-test('handleSetStar: A_ZE_GS_TOKEN 未設定でも保存は成功し、依頼だけ省く', () => {
-  const ss = new FakeSpreadsheet({
-    articles: [ARTICLE_HEADERS_ROW_STAR,
-      ['art-1', 'yt-x', '動画1', 'https://www.youtube.com/watch?v=vidStar0001', '2026-11-14T00:00:00.000Z', '2026-11-14T01:00:00.000Z', '', '', ''],
-    ],
-  });
-  const restore = installSpreadsheet(ss);
-  const calls = [];
-  try {
-    const result = handleSetStar({ id: 'art-1', on: true }, (videoId) => { calls.push(videoId); });
-    assert.equal(result.ok, true);
-    assert.equal(ss.sheets['articles'].rows[1][8], 'on');
-    assert.deepEqual(calls, []);
   } finally { restore(); }
 });
 
@@ -4945,39 +4659,6 @@ test('buildListPayload: 記事に star_state (オーバーライド) と starred
     assert.deepEqual([byId['a3'].star_state, byId['a3'].starred], ['on', true]);
     // 非 YouTube の記事はスター対象外
     assert.deepEqual([byId['a4'].star_state, byId['a4'].starred], ['', false]);
-  } finally { restore(); }
-});
-
-test('fetchFeeds: スター制で、off の最新動画は発火せず、on の古い動画は発火する', () => {
-  const dayMs = 24 * 60 * 60 * 1000;
-  const now = Date.now();
-  const iso = (t) => new Date(t).toISOString();
-  const ss = new FakeSpreadsheet({
-    feeds: [FEED_HEADERS_ROW, YT_FEED_ROW_X],
-    articles: [ARTICLE_HEADERS_ROW_STAR,
-      [articleId('yt-x', 'vidOff00001'), 'yt-x', '外した動画', 'https://www.youtube.com/watch?v=vidOff00001', iso(now - dayMs), iso(now - dayMs), '', '', 'off'],
-      [articleId('yt-x', 'vidOn000001'), 'yt-x', '付けた古い動画', 'https://www.youtube.com/watch?v=vidOn000001', '2025-06-01T00:00:00.000Z', iso(now - dayMs), '', '', 'on'],
-    ],
-  });
-  const body = playlistBodyWith([
-    ['vidOff00001', iso(now - dayMs)],
-    ['vidOn000001', '2025-06-01T00:00:00Z'],
-  ]);
-  const restore = installGasGlobals({
-    SpreadsheetApp: { openById: () => ss },
-    PropertiesService: fakePropertiesService({
-      SPREADSHEET_ID: 'fake-spreadsheet-id', YOUTUBE_API_KEY: 'fake-api-key', A_ZE_GS_TOKEN: 'fake-ze-token', A_ZE_GS_BASE_URL: 'https://a.ze.gs',
-    }).service,
-    UrlFetchApp: { fetch: () => ({ getResponseCode: () => 200, getContentText: () => body }) },
-    Utilities: fakeUtilities,
-  });
-  const calls = [];
-  try {
-    const result = fetchFeeds((videoId) => { calls.push(videoId); });
-    assert.equal(result.ok, true);
-    assert.equal(result.added, 0); // どちらも既存記事
-    // 最新でも off なら発火しない。30日超でも on なら発火する
-    assert.deepEqual(calls, ['vidOn000001']);
   } finally { restore(); }
 });
 

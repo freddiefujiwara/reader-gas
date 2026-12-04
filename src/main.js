@@ -24,8 +24,9 @@
 // revokeShareLink) で行う。発行のたびにレコードを置き換えるため、
 // 旧リンクはその時点で無効になる (TTL は30日)。
 // v2 では RSS フィードの巡回はクライアント側 (url-fetch-gas 経由) で行うため、
-// サーバー側の巡回は YouTube だけを対象にする。A_ZE_GS_TOKEN は
-// 音声抽出トリガー (yt-audio コマンド) を叩くときにだけ読む。
+// サーバー側の巡回は YouTube だけを対象にする。音声抽出 (yt-audio) の
+// 依頼もクライアント側から直接 ze へ出す (2026-12 に作り替え)。サーバーは
+// 抽出済み URL の配布 (?rss=) だけを担い、A_ZE_GS_TOKEN はもう読まない。
 // v3 フェーズ1: フィードIDは URL のハッシュ (feedIdFromUrl) で決め、タイトルは
 // 自動取得のみとする (YouTube は登録時に空で受け、fetchFeeds が補完する)。
 // 既存シートの ID 付け替え (slug → ハッシュ) は完了済みで、現在の行はすべてハッシュ ID。
@@ -742,8 +743,8 @@ function getAudioUrlsMapFromCache(cache) {
 }
 
 // --- YouTube 音声ストリーム URL の配布 (ogp 方式) ---
-// 音声ファイルはどこにも置かない。reader-gas が毎時巡回で yt-audio
-// トリガー (後述) を叩くと、自宅サーバー側のバッチがストリーム URL を
+// 音声ファイルはどこにも置かない。クライアントが yt-audio
+// トリガー (音声抽出の依頼) を叩くと、自宅サーバー側のバッチがストリーム URL を
 // 非同期に抽出し、自宅サーバーの公開ホスト上の audio-urls.json に
 // videoId -> { url, ts, dur } の形で
 // 公開する (dur は実尺・秒で、エントリによっては無い)。?rss= の出力では
@@ -1348,30 +1349,22 @@ function selectFetchTargets(feeds) {
   return (feeds || []).filter((f) => f && f.id && f.url && isYouTubeFeedUrl(f.url));
 }
 
-// --- YouTube 音声抽出トリガー (自宅サーバー連携) ---
-// ogp のフォールバックと同じ形: reader-gas が自宅サーバーの公開ホストの
-// altd コマンド yt-audio を叩くと自宅サーバー側のキューに積まれ、
-// 自宅サーバーのバッチが音声ストリーム
-// URL を抽出して audio-urls.json として公開する (非同期)。
-// ?rss= はその JSON の新鮮なエントリを enclosure として配信する。
-// 発火対象は実効スターの付いた動画だけ (スター制)。実効スターは
-// 手動オーバーライド (記事の star_override) を優先し、無ければ
-// 実効スター選定ルール (effectiveStarRule: フィード個別設定 ?? 全体
-// 設定) を planStarSelection で評価して決める。失敗しても巡回自体は
-// 失敗にしない (fire-and-forget)。
+// --- YouTube 音声抽出 (自宅サーバー連携) ---
+// 音声抽出の依頼 (yt-audio) はクライアント側から直接 ze へ出す
+// (2026-12 に作り替え。以前はこのサーバーの毎時巡回と set_star が
+// 発火していたが、GAS の UrlFetch 日次上限に達すると巡回ごと止まる
+// ため、端末側へ寄せた)。サーバー側は実効スターの計算と、抽出済み
+// URL の ?rss= での配布だけを担う。実効スターは手動オーバーライド
+// (記事の star_override) を優先し、無ければ実効スター選定ルール
+// (effectiveStarRule: フィード個別設定 ?? 全体設定) を
+// planStarSelection で評価して決める。
 
-const YT_AUDIO_TRIGGER_PER_FEED = 3;
-// 全体キャップ。計画合計はフィードごとの本数や全件モードの
-// フィードで増えうるため、
-// 余裕を持たせて200とする (旧上限の100では合計が超過し、フィード
-// 順の後ろのフィードが毎回締め出されていた)。200を超える場合は
-// フィード順の先頭から打ち切るが、手動スターは計画側
-// (planStarredAudioTriggers) で先頭に寄せるため、上限では落ちない。
-const YT_AUDIO_TRIGGER_MAX_PER_RUN = 200;
-// 通常クラスで「短尺」として数えない長さの下限 (秒)。長さがこの値
+// スター選定の既定本数 (recent モードで新しい順に選ぶ件数)。
+const STAR_RULE_DEFAULT_COUNT = 3;
+// スター選定で「短尺」として数えない長さの下限 (秒)。長さがこの値
 // 未満と分かっている動画は最新3本の枠に入れない。ちょうどこの値の
 // 動画は対象 (未満だけを除く)。
-const YT_AUDIO_TRIGGER_MIN_DURATION_SEC = 90;
+const STAR_RULE_DEFAULT_MIN_SEC = 90;
 // 本人のチャンネル「藤原史和 川口を歩くQAエンジニア」。購読同期の
 // 対象外としてピン留めするためにだけ使う (追加・削除ともに対象外)。
 // このチャンネルの動画が全件スター扱いで毎時抽出され直し、常に
@@ -1431,8 +1424,8 @@ function starSettingsOf(feed) {
 // 保存が無い・壊れている場合はこれを使う。
 const STAR_SETTINGS_DEFAULT = {
   mode: 'recent',
-  count: YT_AUDIO_TRIGGER_PER_FEED,
-  minSec: YT_AUDIO_TRIGGER_MIN_DURATION_SEC,
+  count: STAR_RULE_DEFAULT_COUNT,
+  minSec: STAR_RULE_DEFAULT_MIN_SEC,
 };
 
 // 全体設定の正規化 (純関数): { mode, count, minSec } の形に寄せる。
@@ -1506,11 +1499,11 @@ function planStarSelection(videos, rule) {
   const countRaw = Number(r.count);
   const count = Number.isFinite(countRaw)
     ? Math.min(100, Math.max(1, Math.floor(countRaw)))
-    : YT_AUDIO_TRIGGER_PER_FEED;
+    : STAR_RULE_DEFAULT_COUNT;
   const minSecRaw = Number(r.minSec);
   const minSec = Number.isFinite(minSecRaw)
     ? Math.min(86400, Math.max(0, Math.floor(minSecRaw)))
-    : YT_AUDIO_TRIGGER_MIN_DURATION_SEC;
+    : STAR_RULE_DEFAULT_MIN_SEC;
   const candidates = list.filter((v) => {
     // 動画IDの無いものは件数上限の枠も使わないよう、最初に除く。
     if (!v || !String(v.videoId || '')) return false;
@@ -1609,101 +1602,6 @@ function computeStarredArticleIds(feeds, articles, globalSettings) {
     });
   });
   return starred;
-}
-
-// 抽出トリガーの発火計画 (純関数): 実効スターが付いた動画IDを返す。
-// 並びは、手動で付けた分 (star_override='on') を全体の先頭に寄せ
-// (フィード順・フィード内は新しい順)、続いてデフォルト分を
-// フィード順に並べる (手動で外した分は除く)。全体キャップ
-// (YT_AUDIO_TRIGGER_MAX_PER_RUN) は発火側
-// (fireYouTubeAudioTriggers) で付けるが、手動スターが先頭に
-// あるため上限で落ちることはない。
-function planStarredAudioTriggers(feeds, articles, globalSettings) {
-  const { order, byFeedId } = groupStarCandidates(feeds, articles);
-  // フィードごとの材料 (デフォルト計画と動画ID→記事情報) を先に揃える。
-  const perFeed = order.map((feedId) => {
-    const group = byFeedId[feedId];
-    const infoByVideoId = {};
-    group.infos.forEach((info) => {
-      if (info.videoId && !infoByVideoId[info.videoId]) infoByVideoId[info.videoId] = info;
-    });
-    return { group, infoByVideoId, defaultIds: planStarSelection(group.videos, effectiveStarRule(group.feed, globalSettings)) };
-  });
-  const seen = {};
-  const ids = [];
-  const push = (videoId) => {
-    if (!videoId || seen[videoId]) return;
-    seen[videoId] = true;
-    ids.push(videoId);
-  };
-  // 1パス目: 手動で付けた分を先頭へ (フィード順・新しい順)。
-  perFeed.forEach(({ group }) => {
-    group.infos
-      .filter((info) => info.override === 'on' && info.videoId)
-      .sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0))
-      .forEach((info) => { push(info.videoId); });
-  });
-  // 2パス目: デフォルト分をフィード順に (手動で外した分は除く。
-  // 手動で付けた分は seen 済みのため重複しない)。
-  perFeed.forEach(({ infoByVideoId, defaultIds }) => {
-    defaultIds.forEach((videoId) => {
-      const info = infoByVideoId[videoId];
-      if (info && info.override === 'off') return;
-      push(videoId);
-    });
-  });
-  return ids;
-}
-
-// テスト用の差し込み口 (fireTrigger) の解決: 関数でなければ
-// 既定実装に落とす。時間ベーストリガーから呼ばれる経路では
-// イベントオブジェクトが渡ってくるため、この判定が要る。
-function resolveFireTrigger(fireTrigger) {
-  return typeof fireTrigger === 'function' ? fireTrigger : fireYouTubeAudioTrigger;
-}
-
-// 実際のトリガー発火 (1件分)。応答は待たない (muteHttpExceptions)。
-// ベース URL (A_ZE_GS_BASE_URL) が未設定なら何もしない。
-function fireYouTubeAudioTrigger(videoId, token) {
-  const base = scriptBaseUrl('A_ZE_GS_BASE_URL');
-  if (!base) return;
-  UrlFetchApp.fetch(base + '/yt-audio/' + encodeURIComponent(String(videoId || '')), {
-    method: 'get',
-    headers: { 'X-Api-Token': String(token || '') },
-    muteHttpExceptions: true,
-  });
-}
-
-// 発火対象ぶんのトリガーをまとめて発火し、発火件数を返す。
-// A_ZE_GS_TOKEN が未設定なら何もしない (エラーにもしない)。
-// ベース URL (A_ZE_GS_BASE_URL) が未設定の場合も同様に省く。
-// 1回の巡回では最大 YT_AUDIO_TRIGGER_MAX_PER_RUN 件までとし、
-// 残りはログに残して省く。fireTrigger はテスト用の差し込み口
-// (省略時は fireYouTubeAudioTrigger)。時間ベーストリガーから呼ばれる
-// fetchFeeds 経由ではイベントオブジェクトが渡ってくるため、関数で
-// なければ既定実装に落とす。nowMs は30日判定用のテスト差し込み口。
-// 発火対象は plannedIds (スター制の計画) で渡す。渡されなければ
-// 発火しない。
-function fireYouTubeAudioTriggers(feedVideos, fireTrigger, nowMs, plannedIds) {
-  const token = scriptProperty('A_ZE_GS_TOKEN');
-  if (!token) return 0;
-  if (!scriptBaseUrl('A_ZE_GS_BASE_URL')) return 0;
-  const fire = resolveFireTrigger(fireTrigger);
-  const planned = Array.isArray(plannedIds) ? plannedIds : [];
-  const targets = planned.slice(0, YT_AUDIO_TRIGGER_MAX_PER_RUN);
-  if (planned.length > targets.length) {
-    console.log('yt-audio: triggers capped at ' + targets.length + ' of ' + planned.length + ' videos');
-  }
-  let fired = 0;
-  targets.forEach((videoId) => {
-    try {
-      fire(videoId, token);
-      fired++;
-    } catch (e) {
-      // 1件の失敗で残りや巡回全体を止めない。
-    }
-  });
-  return fired;
 }
 
 // --- YouTube チャンネル登録 (購読) とフィードの同期 ---
@@ -2012,9 +1910,9 @@ function fetchYouTubePlaylistFeed(ss, articlesSheet, feed, playlistId, apiKey, e
   return added;
 }
 
-// fireTrigger はテスト用の差し込み口 (音声抽出トリガー用)。
-// 時間ベーストリガーからは引数なし (実際はイベントオブジェクト) で呼ばれる。
-function fetchFeeds(fireTrigger) {
+// 毎時巡回。時間ベーストリガーからは引数なし (実際はイベント
+// オブジェクト) で呼ばれるが、引数は使わない。
+function fetchFeeds() {
   // 記事取得より前に、YouTube のチャンネル登録 (購読) とフィードを
   // 同期する (購読が正。追加も削除も同期)。同期は失敗しても例外を
   // 握る設計だが、念のためここでも握って巡回自体は従来どおり続ける。
@@ -2103,17 +2001,9 @@ function fetchFeeds(fireTrigger) {
       });
     }
   });
-  // 音声抽出は、実効スターの付いた動画だけを ze へ依頼する
-  // (スター制)。実効スターはシートの現在状態 (手動オーバーライド＋
-  // デフォルトルール) から計算するため、記事の保存が済んでから
-  // シートを読み直して計画する。
-  // トリガーの成否は巡回結果に影響させない。
-  try {
-    const planned = planStarredAudioTriggers(feeds, readSheetAsObjects(ss, 'articles'), getStarSettings_(ss));
-    fireYouTubeAudioTriggers(null, fireTrigger, undefined, planned);
-  } catch (e) {
-    // 依頼できなくても記事の取り込みは成功として扱う。
-  }
+  // 音声抽出の依頼はクライアント側が出す (背景更新のついでに、
+  // スター付きで音声URLの無い動画を端末が ze へ直接依頼する)。
+  // 巡回は記事の取り込みだけを担う。
   pruneArticles();
   // 視聴ログの間引きは週1回だけ、この巡回に相乗りする
   // (新しいトリガーは作らない)。失敗しても巡回結果に影響させない。
@@ -2748,11 +2638,9 @@ function regroupFeedsByCategory() {
 // スターの手動オーバーライドを保存する (オーナー専用アクション
 // set_star の本体)。保存先は articles タブの star_override 列だけで、
 // 列が無いシート (移行前) ではヘッダーへ遅延追加する (既存行のセルは
-// 空のまま = '' 扱い)。on=true では保存に加えて、その動画の音声抽出
-// をその場で ze へ依頼する (毎時巡回を待たない)。依頼は
-// fire-and-forget で、失敗しても保存は成功として返す。
-// fireTrigger はテスト用の差し込み口 (省略時は fireYouTubeAudioTrigger)。
-function handleSetStar(body, fireTrigger) {
+// 空のまま = '' 扱い)。音声抽出の依頼はクライアント側がスター付けの
+// 操作に続けてその場で出す (サーバーは依頼しない)。
+function handleSetStar(body) {
   const id = String((body && body.id) || '');
   if (!id) return { ok: false, error: 'invalid', message: 'id is required' };
   const on = isTruthy(body && body.on);
@@ -2773,19 +2661,6 @@ function handleSetStar(body, fireTrigger) {
   // フィードの RSS キャッシュを即時に落とす (次回 ?rss= で再生成)。
   const feedIdx = headers.indexOf('feed_id');
   invalidateRssCache(feedIdx >= 0 ? String(values[rowNum - 1][feedIdx] || '') : '');
-  if (on) {
-    const linkIdx = headers.indexOf('link');
-    const videoId = linkIdx >= 0 ? videoIdFromLink(values[rowNum - 1][linkIdx]) : '';
-    const token = scriptProperty('A_ZE_GS_TOKEN');
-    if (videoId && token) {
-      const fire = resolveFireTrigger(fireTrigger);
-      try {
-        fire(videoId, token);
-      } catch (e) {
-        // 依頼できなくてもオーバーライドの保存は成功として扱う。
-      }
-    }
-  }
   return { ok: true, id, star_state: on ? 'on' : 'off', starred: on };
 }
 
@@ -3311,4 +3186,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, doGet, doPost };
