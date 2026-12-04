@@ -26,7 +26,9 @@
 // v2 では RSS フィードの巡回はクライアント側 (url-fetch-gas 経由) で行うため、
 // サーバー側の巡回は YouTube だけを対象にする。音声抽出 (yt-audio) の
 // 依頼もクライアント側から直接 ze へ出す (2026-12 に作り替え)。サーバーは
-// 抽出済み URL の配布 (?rss=) だけを担い、A_ZE_GS_TOKEN はもう読まない。
+// 抽出済み URL の配布 (?rss=) と、オーナーセッションへの list 応答での
+// 依頼設定 (宛先・トークン) の配布を担う。A_ZE_GS_TOKEN は配布のために
+// だけ読み、サーバーからは発火しない。
 // v3 フェーズ1: フィードIDは URL のハッシュ (feedIdFromUrl) で決め、タイトルは
 // 自動取得のみとする (YouTube は登録時に空で受け、fetchFeeds が補完する)。
 // 既存シートの ID 付け替え (slug → ハッシュ) は完了済みで、現在の行はすべてハッシュ ID。
@@ -775,6 +777,19 @@ function scriptBaseUrl(propName) {
 function audioUrlsJsonUrl() {
   const base = scriptBaseUrl('A_ZE_GS_BASE_URL');
   return base ? base + '/audio-urls.json' : '';
+}
+
+// 音声抽出 (yt-audio) の依頼設定を、list 応答でオーナーセッションに
+// だけ配るための整形 (純関数)。宛先 (A_ZE_GS_BASE_URL) とトークン
+// (A_ZE_GS_TOKEN) の両方が揃ったときだけ { baseUrl, token } を返し、
+// 欠けていれば null を返す (応答には含めない)。クライアントは受け
+// 取った設定をメモリにだけ保持し、永続化しない (asset の設定配布と
+// 同じ方式。公開バンドルへ値を埋め込まないための作り替え)。
+function audioTriggerConfig(baseUrl, token) {
+  const base = String(baseUrl || '').trim().replace(/\/+$/, '');
+  const tok = String(token || '').trim();
+  if (!base || !tok) return null;
+  return { baseUrl: base, token: tok };
 }
 
 // audio-urls.json の本文を videoId -> { url, ts, dur? } のマップとして
@@ -2042,7 +2057,7 @@ function filterArticles(articles) {
   return out;
 }
 
-function buildListPayload(body) {
+function buildListPayload(body, opts = {}) {
   const ss = openDataSpreadsheet();
   const feeds = readSheetAsObjects(ss, 'feeds');
   const feedById = {};
@@ -2088,7 +2103,7 @@ function buildListPayload(body) {
   const articles = body.scope === 'stars'
     ? page.map((a) => ({ id: a.id, starred: a.starred, star_state: a.star_state }))
     : page;
-  return {
+  const payload = {
     ok: true,
     star_settings: starSettings,
     articles,
@@ -2114,6 +2129,21 @@ function buildListPayload(body) {
       unreadCount: unreadByFeed[f.id] || 0,
     })),
   };
+  // 音声抽出の依頼設定 (宛先・トークン) はオーナーセッションにだけ
+  // 配る (読み取り専用セッションの応答には絶対に含めない)。プロパティ
+  // 未設定なら付けない (クライアント側は設定なし＝発火しない、で従来
+  // どおり穏当に無効化される)。
+  if (opts && opts.includeAudioTrigger) {
+    let rawToken = '';
+    try {
+      rawToken = scriptProperty('A_ZE_GS_TOKEN');
+    } catch (e) {
+      rawToken = '';
+    }
+    const cfg = audioTriggerConfig(scriptBaseUrl('A_ZE_GS_BASE_URL'), rawToken);
+    if (cfg) payload.audioTrigger = cfg;
+  }
+  return payload;
 }
 
 // --- Feed management (owner only) ---
@@ -3179,7 +3209,9 @@ function doPost(e) {
       return jsonOutput(ownerActions[action]());
     }
     if (action === 'list') {
-      return jsonOutput(buildListPayload(body));
+      // 音声抽出の依頼設定はオーナーセッションの応答にだけ含める
+      // (セッションの role から組み立て側へフラグを渡す)。
+      return jsonOutput(buildListPayload(body, { includeAudioTrigger: session.role === 'owner' }));
     }
     return jsonOutput({ ok: false, error: 'unknown_action' });
   } catch (err) {
