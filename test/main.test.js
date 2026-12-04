@@ -60,6 +60,11 @@ import {
   pastGuardOf,
   normalizePruneExempt,
   pruneExemptOf,
+  normalizeFetchMode,
+  fetchModeOf,
+  sanitizeFetchModeReports,
+  planFetchModeUpdates,
+  applyFetchModeReports,
   computeStarredArticleIds,
   escapeXml,
   videoIdFromLink,
@@ -317,7 +322,7 @@ test('buildFeedRow: 新規はキャッシュ欄が空、更新は保持、URL変
   assert.deepEqual(created, {
     id: 'zenn', title: 'Zenn', url: 'https://zenn.dev/feed', category: 'tech',
     etag: '', last_modified: '', last_fetched_at: '', last_status: '', last_error: '', sort_order: '', sync_deletes: '',
-    star_mode: '', star_count: '', star_min_sec: '', past_guard: '', prune_exempt: '',
+    star_mode: '', star_count: '', star_min_sec: '', past_guard: '', prune_exempt: '', fetch_mode: '',
   });
   const existing = {
     id: 'zenn', title: 'Old', url: 'https://zenn.dev/feed', category: '',
@@ -619,6 +624,152 @@ test('prune_exempt: buildFeedRow は明示を反映し、未指定では既存�
   const existing = { ...feed, etag: '', last_modified: '', last_fetched_at: '', last_status: '', last_error: '', sort_order: '', sync_deletes: '', prune_exempt: 'off' };
   assert.equal(buildFeedRow(feed, existing).prune_exempt, 'off');
   assert.equal(buildFeedRow({ ...feed, pruneExempt: '' }, existing).prune_exempt, '');
+});
+
+test('fetch_mode: normalizeFetchMode は direct/proxy 以外を未指定に倒し、fetchModeOf は未指定を null で返す', () => {
+  assert.equal(normalizeFetchMode(' DIRECT '), 'direct');
+  assert.equal(normalizeFetchMode('proxy'), 'proxy');
+  assert.equal(normalizeFetchMode('junk'), '');
+  assert.equal(normalizeFetchMode(''), '');
+  assert.equal(normalizeFetchMode(null), '');
+  assert.equal(fetchModeOf({ fetch_mode: 'proxy' }), 'proxy');
+  assert.equal(fetchModeOf({ fetchMode: 'direct' }), 'direct');
+  assert.equal(fetchModeOf({ fetch_mode: '' }), null);
+  assert.equal(fetchModeOf({}), null);
+});
+
+test('fetch_mode: buildFeedRow は既存行の値を引き継ぎ、新規行は未指定にする (編集で学習を消さない)', () => {
+  const feed = { id: 'a', title: 'A', url: 'https://example.com/f', category: '' };
+  assert.equal(buildFeedRow(feed, null).fetch_mode, '');
+  const existing = { ...feed, etag: '', last_modified: '', last_fetched_at: '', last_status: '', last_error: '', sort_order: '', sync_deletes: '', fetch_mode: 'proxy' };
+  assert.equal(buildFeedRow(feed, existing).fetch_mode, 'proxy');
+});
+
+test('fetch_mode: sanitizeFetchModeReports は不正な項目を落とし、上限で切る', () => {
+  assert.deepEqual(sanitizeFetchModeReports(null), {});
+  assert.deepEqual(sanitizeFetchModeReports('direct'), {});
+  assert.deepEqual(sanitizeFetchModeReports(['direct']), {});
+  assert.deepEqual(
+    sanitizeFetchModeReports({ a: 'direct', b: 'PROXY', c: 'junk', d: '', e: 42 }),
+    { a: 'direct', b: 'proxy' },
+  );
+  const many = {};
+  for (let i = 0; i < 120; i++) many['f' + i] = 'direct';
+  assert.equal(Object.keys(sanitizeFetchModeReports(many)).length, 100);
+});
+
+test('fetch_mode: planFetchModeUpdates は変化がある行だけを返し、行 ID と URL ハッシュの両方で照合する', () => {
+  const headers = [...FEED_HEADERS_ROW, 'fetch_mode'];
+  const urlA = 'https://example.com/a.xml';
+  const urlB = 'https://example.com/b.xml';
+  const values = [
+    headers,
+    ['slug-a', 'A', urlA, 'tech', '', '', '', '', '', '', '', '', '', '', '', '', 'direct'],
+    [feedIdFromUrl(urlB), 'B', urlB, 'tech', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+  ];
+  // slug ID の行へは URL ハッシュ経由で届く。既に同じ値の行は対象外。
+  assert.deepEqual(
+    planFetchModeUpdates(values, headers, { [feedIdFromUrl(urlA)]: 'direct' }),
+    [],
+  );
+  assert.deepEqual(
+    planFetchModeUpdates(values, headers, { [feedIdFromUrl(urlA)]: 'proxy', [feedIdFromUrl(urlB)]: 'direct' }),
+    [{ rowNum: 2, mode: 'proxy' }, { rowNum: 3, mode: 'direct' }],
+  );
+  // 行 ID での照合と、報告が無い行はそのまま。
+  assert.deepEqual(
+    planFetchModeUpdates(values, headers, { zenn: 'proxy' }),
+    [{ rowNum: 4, mode: 'proxy' }],
+  );
+  assert.deepEqual(planFetchModeUpdates(values, headers, {}), []);
+  assert.deepEqual(planFetchModeUpdates(values, headers, null), []);
+});
+
+test('fetch_mode: planFetchModeUpdates は fetch_mode 列が無いシートでも現在値を未指定として扱う', () => {
+  const values = [
+    FEED_HEADERS_ROW,
+    ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', '', '', '', '', '', '', '', ''],
+  ];
+  assert.deepEqual(
+    planFetchModeUpdates(values, FEED_HEADERS_ROW, { zenn: 'direct' }),
+    [{ rowNum: 2, mode: 'direct' }],
+  );
+});
+
+test('fetch_mode: applyFetchModeReports は列を遅延追加し、変化した行だけを書く', () => {
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW,
+      ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', '', '', '', '', '', '', '', ''],
+      ['nhk', 'NHK', 'https://example.com/nhk.xml', 'news', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ],
+    articles: [ARTICLE_HEADERS_ROW],
+  });
+  const restore = installSpreadsheet(ss);
+  try {
+    assert.equal(applyFetchModeReports({ zenn: 'proxy' }), 1);
+    const rows = ss.sheets.feeds.rows;
+    assert.equal(rows[0][16], 'fetch_mode');
+    assert.equal(rows[1][16], 'proxy');
+    assert.equal(rows[2][16], undefined);
+    // 同じ値の再報告では書かない。
+    assert.equal(applyFetchModeReports({ zenn: 'proxy' }), 0);
+    // 変化したら書く。
+    assert.equal(applyFetchModeReports({ zenn: 'direct' }), 1);
+    assert.equal(ss.sheets.feeds.rows[1][16], 'direct');
+    // 空・不正な報告では何もしない (列も足さない)。
+    assert.equal(applyFetchModeReports({}), 0);
+    assert.equal(applyFetchModeReports({ zenn: 'junk' }), 0);
+  } finally { restore(); }
+});
+
+test('fetch_mode: buildListPayload は fetchMode を全セッションへ配り、シートの値を反映する', () => {
+  const headers = [...FEED_HEADERS_ROW, 'fetch_mode'];
+  const ss = new FakeSpreadsheet({
+    feeds: [headers,
+      ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', '', '', '', '', '', '', '', '', 'proxy'],
+      ['nhk', 'NHK', 'https://example.com/nhk.xml', 'news', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ],
+    articles: [ARTICLE_HEADERS_ROW],
+  });
+  const restore = installSpreadsheet(ss);
+  try {
+    // 読み取り専用 (フラグなし) でも fetchMode は配られる。
+    const payload = buildListPayload({});
+    const byId = {};
+    payload.feeds.forEach((f) => { byId[f.id] = f; });
+    assert.equal(byId['zenn'].fetchMode, 'proxy');
+    assert.equal(byId['nhk'].fetchMode, null);
+  } finally { restore(); }
+});
+
+test('fetch_mode: doPost list はオーナーの報告だけを反映し、readonly へも fetchMode を配る', () => {
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW,
+      ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ],
+    articles: [ARTICLE_HEADERS_ROW],
+  });
+  const restore = installSpreadsheet(ss);
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    // readonly の報告は無視される (シートは変わらない) が、応答は返る。
+    const readonly = issueSession('readonly');
+    const roRes = post({ action: 'list', sessionToken: readonly.sessionToken, fetchModeReports: { zenn: 'proxy' } });
+    assert.equal(roRes.ok, true);
+    assert.equal(roRes.feeds[0].fetchMode, null);
+    assert.equal(ss.sheets.feeds.rows[0].length, 16);
+    // オーナーの報告は反映され、その応答の fetchMode にも載る。
+    const owner = issueSession('owner');
+    const owRes = post({ action: 'list', sessionToken: owner.sessionToken, fetchModeReports: { zenn: 'proxy' } });
+    assert.equal(owRes.ok, true);
+    assert.equal(owRes.feeds[0].fetchMode, 'proxy');
+    assert.equal(ss.sheets.feeds.rows[0][16], 'fetch_mode');
+    assert.equal(ss.sheets.feeds.rows[1][16], 'proxy');
+    // 次回の readonly 応答にも、確定した値が配られる。
+    const roRes2 = post({ action: 'list', sessionToken: readonly.sessionToken });
+    assert.equal(roRes2.feeds[0].fetchMode, 'proxy');
+  } finally { restore(); }
 });
 
 test('countUnreadByFeed: サーバー側に既読状態が無いため記事数をそのまま数える', () => {
@@ -1794,7 +1945,7 @@ test('buildListPayload: フィードは fetchUrl を持ち、応答形は slim �
     assert.equal(byId['yt-x'].unreadCount, 1);
     // フィードのキー集合は slim 化後 (PR #16) の形から enabled を除き、
     // sortDirection と syncDeletes を加えた形に固定する
-    assert.deepEqual(Object.keys(byId['yt-x']).sort(), ['category', 'fetchUrl', 'id', 'pastGuard', 'pruneExempt', 'sortDirection', 'starCount', 'starMinSec', 'starMode', 'syncDeletes', 'title', 'unreadCount', 'url']);
+    assert.deepEqual(Object.keys(byId['yt-x']).sort(), ['category', 'fetchMode', 'fetchUrl', 'id', 'pastGuard', 'pruneExempt', 'sortDirection', 'starCount', 'starMinSec', 'starMode', 'syncDeletes', 'title', 'unreadCount', 'url']);
     // 既読は端末ローカル管理のため、isRead は常に false
     assert.equal(payload.articles[0].isRead, false);
   } finally { restore(); }
@@ -2368,7 +2519,7 @@ test('handleSaveFeed: slug ID の既存行は URL 一致で更新され、ID と
   } finally { restore(); }
 });
 
-test('handleSaveFeed: id 指定の更新は行を書き換え、16列で保存される (属性列を遅延追加)', () => {
+test('handleSaveFeed: id 指定の更新は行を書き換え、17列で保存される (属性列を遅延追加)', () => {
   const { ss, restore } = saveFeedEnv([
     ['zenn', 'Zenn', 'https://zenn.dev/feed', 'tech', '', '', '', '', ''],
   ]);
@@ -2382,7 +2533,7 @@ test('handleSaveFeed: id 指定の更新は行を書き換え、16列で保存�
     // enabled / is_private 列は撤去済み: E列 (index 4) は etag になる。
     // 入力の enabled は無視される。sort_order / sync_deletes / star_* /
     // past_guard / prune_exempt 列は保存時に末尾へ遅延追加され、
-    // 行は16列になる (未指定なので値は空)。
+    // 行は17列になる (未指定なので値は空)。
     assert.equal(rows[0][9], 'sort_order');
     assert.equal(rows[0][10], 'sync_deletes');
     assert.equal(rows[0][11], 'star_mode');
@@ -2390,7 +2541,8 @@ test('handleSaveFeed: id 指定の更新は行を書き換え、16列で保存�
     assert.equal(rows[0][13], 'star_min_sec');
     assert.equal(rows[0][14], 'past_guard');
     assert.equal(rows[0][15], 'prune_exempt');
-    assert.equal(rows[1].length, 16);
+    assert.equal(rows[0][16], 'fetch_mode');
+    assert.equal(rows[1].length, 17);
     assert.equal(rows[1][4], '');
     assert.equal(rows[1][9], '');
     assert.equal(rows[1][10], '');

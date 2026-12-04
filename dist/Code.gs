@@ -2126,6 +2126,9 @@ function buildListPayload(body, opts = {}) {
       pastGuard: pastGuardOf(f),
       // ローカル掃除の対象外設定も、掃除を行う端末側が要る。
       pruneExempt: pruneExemptOf(f),
+      // 取得方式の学習結果 (試行順のヒント)。秘密情報ではないため
+      // 読み取り専用セッションにもそのまま配る。
+      fetchMode: fetchModeOf(f),
       unreadCount: unreadByFeed[f.id] || 0,
     })),
   };
@@ -2342,6 +2345,9 @@ function buildFeedRow(feed, existing) {
     prune_exempt: feed.pruneExempt !== undefined
       ? normalizePruneExempt(feed.pruneExempt)
       : (prev ? normalizePruneExempt(prev.prune_exempt) : ''),
+    // 取得方式の学習結果: 保存フォームからは送られないため、既存行の
+    // 値をそのまま引き継ぐ (フィード編集で学習を消さない)。
+    fetch_mode: prev ? normalizeFetchMode(prev.fetch_mode) : '',
   };
 }
 
@@ -2439,6 +2445,83 @@ function pruneExemptOf(f) {
   const src = f || {};
   const raw = src.prune_exempt !== undefined ? src.prune_exempt : src.pruneExempt;
   return normalizePruneExempt(raw) || null;
+}
+
+// フィードの取得方式の学習結果。シートの fetch_mode 列に 'direct'
+// (ブラウザから直接取得できた) / 'proxy' (直接が失敗し、
+// url-fetch-gas 経由で取れた) を保存し、未指定は ''。API へは
+// 未指定を null で返す。印はクライアントが次回の取得で試す順番の
+// ヒントでしかなく、どちらの順でももう一方へのフォールバックは
+// 常に残る (失敗の検出は CORS と回線不良を区別できないため、
+// 印を絶対視しない)。サーバーは属性の置き場所と配布だけを担い、
+// 学習と試行順の決定はクライアントが行う (過去分ガードと同じ分担)。
+function normalizeFetchMode(value) {
+  const v = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+  return v === 'direct' || v === 'proxy' ? v : '';
+}
+
+function fetchModeOf(f) {
+  const src = f || {};
+  const raw = src.fetch_mode !== undefined ? src.fetch_mode : src.fetchMode;
+  return normalizeFetchMode(raw) || null;
+}
+
+// 1回の list リクエストで受け付ける取得方式の報告の上限件数。
+const FETCH_MODE_MAX_REPORTS = 100;
+
+// list リクエストに相乗りする取得方式の報告 ({ feedId: mode }) を
+// 整形する。オブジェクトでない入力は空にし、値が 'direct' /
+// 'proxy' に正規化できない項目と上限を超えた分は落とす。
+function sanitizeFetchModeReports(input) {
+  const out = {};
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
+  for (const key of Object.keys(input)) {
+    if (Object.keys(out).length >= FETCH_MODE_MAX_REPORTS) break;
+    if (typeof key !== 'string' || !key || key.length > READ_SYNC_ID_MAX_CHARS) continue;
+    const mode = normalizeFetchMode(input[key]);
+    if (mode) out[key] = mode;
+  }
+  return out;
+}
+
+// 報告と現在のシート値 (values / headers) から、書き込みが要る行
+// だけを { rowNum, mode } で返す (純関数)。照合キーは行 ID と
+// URL ハッシュ (feedIdFromUrl) の両方にする: クライアントの
+// 同一性は URL ハッシュのため、シート ID がハッシュと一致しない
+// 行 (移行前の slug ID 等) にも報告が届くようにする。
+function planFetchModeUpdates(values, headers, reports) {
+  const clean = sanitizeFetchModeReports(reports);
+  if (!Object.keys(clean).length || !values || values.length < 2) return [];
+  const updates = [];
+  for (let i = 1; i < values.length; i++) {
+    const row = rowObject(headers, values[i]);
+    if (!row.id) continue;
+    let reported = clean[String(row.id)];
+    if (!reported && row.url) reported = clean[feedIdFromUrl(String(row.url))];
+    if (!reported) continue;
+    if (reported !== normalizeFetchMode(row.fetch_mode)) {
+      updates.push({ rowNum: i + 1, mode: reported });
+    }
+  }
+  return updates;
+}
+
+// 取得方式の報告を feeds シートへ反映する (薄いシート層)。
+// fetch_mode 列が無ければ遅延追加し、値が変わる行のセルだけを
+// 書く。書き込んだ件数を返す。
+function applyFetchModeReports(reports) {
+  const clean = sanitizeFetchModeReports(reports);
+  if (!Object.keys(clean).length) return 0;
+  const ss = openDataSpreadsheet();
+  const sheet = getSheetOrCreate(ss, 'feeds', FEEDS_HEADERS);
+  const values = sheet.getDataRange().getValues();
+  if (!values.length) return 0;
+  const headers = values[0].slice();
+  const colIdx = ensureColumnIndex(sheet, headers, 'fetch_mode');
+  if (colIdx === headers.length) headers.push('fetch_mode');
+  const updates = planFetchModeUpdates(values, headers, clean);
+  updates.forEach((u) => { sheet.getRange(u.rowNum, colIdx + 1).setValue(u.mode); });
+  return updates.length;
 }
 
 // Shapes a feeds-tab object (or a buildFeedRow result) into the API feed item.
@@ -2545,7 +2628,7 @@ function handleSaveFeed(body, resolveHandle) {
     headers.push('sync_deletes');
   }
   // スター選定の3列と過去分ガードの列も同じ移行パターンで遅延追加する。
-  ['star_mode', 'star_count', 'star_min_sec', 'past_guard', 'prune_exempt'].forEach((name) => {
+  ['star_mode', 'star_count', 'star_min_sec', 'past_guard', 'prune_exempt', 'fetch_mode'].forEach((name) => {
     if (!headers.includes(name)) {
       ensureColumnIndex(sheet, headers, name);
       headers.push(name);
@@ -3209,6 +3292,11 @@ function doPost(e) {
       return jsonOutput(ownerActions[action]());
     }
     if (action === 'list') {
+      // 取得方式の学習報告 (fetchModeReports) はオーナーセッション
+      // からのものだけを反映する (読み取り専用の報告は無視する)。
+      // 応答の組み立てより先に反映し、この応答の fetchMode にも
+      // 最新の値を載せる。
+      if (session.role === 'owner') applyFetchModeReports(body.fetchModeReports);
       // 音声抽出の依頼設定はオーナーセッションの応答にだけ含める
       // (セッションの role から組み立て側へフラグを渡す)。
       return jsonOutput(buildListPayload(body, { includeAudioTrigger: session.role === 'owner' }));
