@@ -1,104 +1,175 @@
 # reader-gas
 
-Web版RSSリーダー `/reader` のバックエンド (Google Apps Script Web App)。
+This Google Apps Script web app is the backend for the RSS reader at `/reader`. The web app uses the `doPost` JSON API to read feeds and articles and to manage feeds. Read status stays on the device. The server does not store it.
 
-- 毎時トリガー `fetchFeeds` が YouTube フィードだけを Data API 経由で巡回し、新着記事を `articles` シートへ追記する (通常の RSS フィードは v2 でクライアント側が取得する)
-- フィードの並び (表示順 = `feeds` シートの行順) は、毎時 `fetchFeeds` の保守処理でカテゴリごとに安定グループ化する (カテゴリ同士の順番は現在の出現順、カテゴリ内の順番は現在の並びをそのまま維持)。新規フィードは末尾に追加されるため、放っておくとカテゴリが散らかる。順序が変わるときだけ全列の値を保持したまま行を一括で書き戻し、行の追加・削除はしない
-- YouTube のチャンネル登録 (購読) を正として、毎時巡回の記事取得より前に `syncYouTubeSubscriptions` が YouTube フィードを同期する (追加も削除も同期)。購読の取得は YouTube 連携サービス (Advanced Service、要 `youtube.readonly` スコープ) を所有者アカウントの権限で使う (動画取得の APIキー方式とは別経路)。同期対象はチャンネル正規形 URL (`/channel/UC...`) のフィードだけで、通常フィードやプレイリストフィードには触らない。本人のチャンネル (`UCbiDZXbr391oT_vsRiqwPFg`、コード内 `YT_AUDIO_ALWAYS_CHANNEL_ID`) は購読に現れないため常に対象外 (ピン留め)。新規追加のジャンルは仮に `YouTube` とし (後から管理画面で変更できる)、タイトルは追加時にだけ購読側の名前を設定する (既存行のタイトルは手編集されうるため同期しない)。安全策: 購読の取得に失敗した・0件だった場合は同期を中止して何も変更せず、削除は1回5件が上限 (超えたら削除だけを中止して警告を残す)。同期の結果 (追加・削除・中止の件数と理由) は Logger に残る
-- プレイリストフィード: YouTube のプレイリスト URL (`/playlist?list=...`、公開・限定公開どちらでも可) もフィードとして登録できる。プレイリスト ID は英数・ハイフン・アンダースコアで10文字以上を対象とし (クライアント側の検証規則と一致)、WL (後で見る)・LL (高評価) のような短い特殊 ID は弾く (公式 API では取得できないため)。LR (ラジオ)・RD (ミックス) で始まる自動生成プレイリストも、playlistItems が0件を返して取り込めないため登録時に弾く。毎時巡回で `playlistItems` (APIキー方式、最大2ページ＝100件) を取り込み、記事の並びはプレイリストへの追加順 (`published_at` には追加日時を入れる)。タイトルは `playlists.list` で補完する。プレイリストが正の削除同期を行う: 全ページの取得が成功し、かつ取得件数が1件以上のときだけ、取得集合に無い既存記事を削除する (取得失敗・0件では削除しない。1回の削除上限は20件で、超えたら削除だけを中止して警告を残す)。購読同期の対象ではない
-- YouTube の音声は ogp と同じ非同期の形で扱う: 抽出の依頼はクライアント (reader) 側が出す (2026-12 に作り替え。以前は毎時巡回と set_star がサーバー側で発火していたが、GAS の UrlFetch 日次上限に達すると巡回ごと止まるため端末側へ寄せた)。クライアントは背景更新とスター付けのついでに、実効スターの付いた動画のうち音声URLが無い・古いものを、自宅サーバーの公開ホストの `yt-audio` コマンドへ直接依頼する (宛先とトークンは `list` 応答でオーナーセッションにだけ配られ、クライアントはメモリにだけ保持する。以前はビルド時環境変数で渡していたが、公開バンドルへ値を埋め込まないためサーバー配布へ作り替えた)。このサーバーは実効スターの計算と、抽出済み URL の配布だけを担う。スター選定 (デフォルトは各フィードの新しい順3本。スター制は下記参照) では、長さが90秒未満と分かっている動画は数えない (Shorts・短尺クリップ対策。枠を消費せず次の動画が繰り上がる)。動画の長さは取り込み時に `videos.list` (`part=contentDetails`) で補い、`articles` の `duration_sec` 列へ保存する (既存記事へも埋め戻す)。チャンネルは候補をまとめて1回で引き、プレイリストはページ単位 (最大50件) で引き、対象は新規行と長さが空の既存行だけに絞る。長さが取れなかった動画は fail-open で通常どおり数える。ジャンルによる特別扱いはしない (旧来のジャンル「音楽」の特別ルール〈期間なし・新しい順20本〉は廃止し、音楽チャンネルも通常の3本に戻した。過去分を広く再生したい用途はプレイリストフィードでカバーする)。自宅サーバー側が抽出結果を `<A_ZE_GS_BASE_URL>/audio-urls.json` (動画ID → `{url, ts, dur}`、`dur` は実尺・秒で無いエントリもある) として公開する。RSS 出力 (`?rss=`) はその JSON を読み、抽出から5時間以内のエントリがあるアイテムにだけ enclosure として付け、エントリに `dur` があれば整数秒に丸めた `<itunes:duration>` も付ける (音声ファイル自体はどこにも置かない)。スクリプトプロパティ `YT_PLAY_TOKEN` が設定されている場合は、enclosure の URL は抽出済みの直接 URL ではなく、自宅サーバーの中継 URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`) になる (直接 URL は通常の GET が約31KB/秒まで絞られ、長編動画の再生開始が約40秒かかるため。中継は Range 取得で引き直して流すだけで、ファイルは置かない)。未設定・空なら従来どおり直接 URL のまま。実尺を RSS 側に持たせるのは、この音声ストリームが断片化 MP4 (fMP4) で長さ情報が二重に入るため、プレイヤー (特に iOS) が長さを二重に数えて実尺の2倍を表示してしまうからで、クライアントは `itunes:duration` を表示・シークの正として使う
-- 例外 (全件クラス) は2種類で、最新3本の上限も90秒未満の除外も付けない: 本人のチャンネル「藤原史和 川口を歩くQAエンジニア」(`UCbiDZXbr391oT_vsRiqwPFg`、コード内 `YT_AUDIO_ALWAYS_CHANNEL_ID`) は常時対応とし、取得できた動画 (最大20本) を毎時すべて依頼し直す。自宅サーバー側のバッチは URL が4時間を超えたエントリを取り直すため、毎時キューに入れ直すことでこのチャンネルの音声 URL は失効前に更新され続け、常に再生可能な状態が保たれる (自宅サーバー側の変更は不要)。もう1種類はプレイリストフィードで、本人が手で選んだ動画の集まりのため、取り込んだ記事すべてを対象にする (手で選んだものを長さで落とさない)。全体の発火キャップは 200件 (計画合計の内訳は通常分 (3本/フィード) + 全件クラス分。旧上限の100件では合計が超過し、フィード順の後ろのフィードが毎回締め出されていたため引き上げた。200を超える場合はフィード順の先頭から200件で打ち切るが、手動スターは計画側で先頭に寄せるため上限では落ちない)
-- 再生対象はスター制: 実際に抽出を依頼し、RSS に enclosure を付けるのは「実効スター」が付いた動画だけ。`articles` タブの `star_override` 列には手動オーバーライドだけを保存し (`on` = 手動で付けた / `off` = 手動で外した / 空 = 自動判定に任せる)、実効スターはオーバーライドがあればそれ、無ければ上記のデフォルトルールを現在の記事集合に対して評価した結果で決める。デフォルトのランキングはオーバーライドの有無に関係なく記事集合全体で評価するため、手動で外した動画の枠に次の動画が繰り上がることはない。付け外しは `set_star` アクション (オーナー専用) で行い、付けた場合はその場で抽出も依頼する。発火計画では手動で付けた分を全体の先頭に並べる (フィード順・新しい順) ため、手動スターが全体キャップで締め出されることはない。`list` の各記事には `star_state` (オーバーライド値) と `starred` (実効スター) が付く。列が無いシートでは全行が自動判定になるため、移行なしで従来の挙動と一致する
-- 視聴ログ: クライアントが `log_events` (オーナー専用) で送るイベント (`feed_view` = フィードを開いた / `article_open` = 記事を開いた / `play` = 再生し、停止時点で聴いた秒数を伴う / `scroll` = そのフィードのタイムラインをスクロールした。クリックより弱いシグナルで、クライアントが訪問ごとに最大1回だけ送る / `expand` = 記事カードの要約を「もっと見る」で展開した。記事への興味の強さを示すシグナル) を `events` タブへ一括追記する。週次集計 (`weekly_stats` タブ、週の開始日は月曜・Asia/Tokyo) への畳み込みと90日超の生ログの間引きは、毎時 `fetchFeeds` に相乗りして週1回だけ走る (最終実行はスクリプトプロパティ `WEEKLY_ROLLUP_LAST_RUN_AT` で判定し、新しいトリガーは作らない)。集計は無期限に残り、`stats` アクションで直近26週分＋今週の未集計分を返す
-- フロントは `doPost` の JSON API でフィード一覧と記事を読み、フィード管理を行う (既読状態は端末ローカル管理で、サーバーは持たない)
-- 認証は tweet-gas と同型: Google IDトークンをサーバー側で検証し、オーナー本人にだけセッションを発行する
+Sign-in works like tweet-gas. The server checks the Google ID token and creates an owner session only for the owner.
 
-## シート構成
+## How feeds update
 
-スプレッドシートはスクリプトプロパティ `SPREADSHEET_ID` で指定する (コードにIDを直書きしない)。
+The `fetchFeeds` trigger runs every hour. It gets new YouTube items through the Data API and adds them to the `articles` sheet. In v2, the browser gets ordinary RSS feeds itself.
 
-| タブ | 内容 |
-|---|---|
-| `feeds` | フィード正本。管理はフロントの管理画面 (listFeeds / saveFeed / deleteFeed / reorderFeeds) から行う。`sort_order` 列に記事の並び順を保存する (`asc` = 古い順、それ以外は既定の新しい順。列が無い既存タブには保存時・巡回時にヘッダーを遅延追加する) |
-| `articles` | 記事本体。`id` はフィードID＋guid/リンクの SHA-256。`star_override` 列にスターの手動オーバーライドだけを保存する (空 = 自動判定)。`duration_sec` 列に YouTube 動画の長さ (秒) を保存する (スター判定で90秒未満を除く材料。空 = 不明で fail-open 側に倒れる。列が無い既存タブには巡回時にヘッダーを遅延追加する) |
-| `owner_sessions` | セッションのトークンハッシュだけを保存 (自動作成)。複数端末の同時セッション可。`role` が `owner` / `readonly` |
-| `events` | 視聴ログの生イベント (自動作成)。列は `ts, type, feed_id, feed_title, article_id, article_title, seconds` (`seconds` は `play` のみ)。保持は90日 |
-| `weekly_stats` | 週次集計 (自動作成)。列は `week` (月曜・Asia/Tokyo の開始日), `feed_id, feed_title, views, opens, plays, seconds, scrolls, expands`。無期限に残す。`scrolls` / `expands` は末尾に後付けした列で、列の無い既存タブには集計の追記時にヘッダーを遅延追加する (既存行は0件扱い) |
+- The row order in `feeds` is the display order. New feeds go at the end. During each hourly run, `fetchFeeds` puts feeds in category groups. It keeps the order in which the categories first appear and keeps the existing order within each category. If the order changes, it writes all rows back together, keeps every column value, and does not add or delete rows.
+- Before fetching items, `syncYouTubeSubscriptions` adds or removes channel feeds to match the owner's YouTube subscriptions. It reads subscriptions as the owner through the YouTube Advanced Service. This needs the `youtube.readonly` scope and is separate from the API key used to get videos.
+- Subscription sync checks only standard channel URLs (`/channel/UC...`). It leaves ordinary feeds and playlists alone. The owner's channel (`UCbiDZXbr391oT_vsRiqwPFg`, called `YT_AUDIO_ALWAYS_CHANNEL_ID` in the code) is pinned because it does not appear in the owner's subscriptions.
+- A new channel gets the category `YouTube` and the title from YouTube. You can change the category later on the feed management screen. Sync does not rename an existing feed, so it keeps manual title edits.
+- If the subscription request fails or returns no subscriptions, sync changes nothing. If more than five feeds would be removed in one run, sync skips those removals and logs a warning. Logger records the result, including counts and reasons for additions, removals, and skipped changes.
 
-保持ルール: 記事は、取り込んでから60日経過または新しい順5,000件を超えた分を削除する。イベントの生ログは、週次集計へ畳んだうえで90日を超えた分を削除する (集計は残る)。
+### YouTube playlist feeds
+
+You can add a public or unlisted YouTube playlist using `/playlist?list=...`. A supported ID is at least 10 characters long and uses only letters, numbers, hyphens, or underscores. The browser uses the same rules. The app rejects short special IDs such as `WL` (Watch Later) and `LL` (Liked videos), since the official API cannot fetch them. It also rejects auto-made radio and mix playlists whose IDs start with `LR` or `RD`, since playlistItems returns no items for them.
+
+Each hour, `playlistItems` uses the API key to get up to two pages (100 items). The app uses the order in which videos were added to the playlist and stores the time each was added in `published_at`. It gets the title with `playlists.list`.
+
+The playlist is the source of truth. The app removes articles that are not in the fetched list only if every page loaded and at least one item came back. It does not remove anything if the fetch fails or returns no items. If more than 20 items would be removed in one run, it skips those removals and logs a warning. Subscription sync does not touch playlists.
+
+## YouTube audio
+
+### How the browser requests audio
+
+Audio extraction runs as a separate job, like ogp. Since December 2026, the browser (reader) has sent the requests. In the old setup, the hourly job and set_star sent them from Apps Script. When Apps Script hit its daily UrlFetch limit, the whole feed update stopped.
+
+On a background refresh or when you add a star, the browser sends a request straight to the home server's public `yt-audio` command for each starred video with a missing or old audio URL. The `list` response sends the command URL and token only to owner sessions. The browser keeps them only in memory. They are no longer passed at build time, so the public bundle does not contain them. The Apps Script backend decides which items count as starred and returns audio URLs that are ready.
+
+### Which videos get audio
+
+By default, the newest three eligible videos in each feed get audio. Videos known to be shorter than 90 seconds do not take a slot, so the next video can take their place. This keeps Shorts and other short clips out. Videos with an unknown length still count.
+
+The app gets length with `videos.list` (`part=contentDetails`) and saves it in the `duration_sec` column of `articles`. It does this for new rows and older rows with no length. It asks once for all candidates in each channel and once per page (up to 50 items) in each playlist. Music channels use the same three-video rule as other channels. The old rule for the `音楽` category (the 20 newest, with no age limit) is gone. Use a playlist feed if you want to play more older videos.
+
+Two kinds of feed skip both the three-video limit and the 90-second cutoff:
+
+- The owner's channel, `藤原史和 川口を歩くQAエンジニア` (`UCbiDZXbr391oT_vsRiqwPFg`, called `YT_AUDIO_ALWAYS_CHANNEL_ID` in the code). All available items (up to 20) go back on the queue every hour. The home server refreshes URLs that are more than four hours old, so these URLs are renewed before they expire without changing the home server.
+- Playlist feeds. Every fetched item counts because the owner chose those videos by hand.
+
+The app plans up to 200 requests across normal and all-item feeds. The old limit of 100 kept leaving out feeds near the end of the list. If the plan has more than 200 requests, it uses feed order to cut the list at 200. Manual stars go first so they keep their places.
+
+### Stars and manual choices
+
+The app requests audio and includes it in RSS only for videos that count as starred. The `star_override` column in `articles` stores only manual choices: `on` means you added a star, `off` means you removed it, and blank means the normal rule applies. The normal ranking always looks at the whole set of articles, including manual choices. Removing a star does not give that slot to the next video.
+
+Only the owner can call `set_star`. Adding a star also asks for audio right away. The request plan puts manually starred items first, in feed order and then newest first. The `list` response includes each article's `star_state` (manual setting) and `starred` (whether it counts as starred). If an old sheet has no `star_override` column, every row uses the normal rule and you do not need to migrate the sheet.
+
+### How RSS links to the audio
+
+The home server publishes the results at `<A_ZE_GS_BASE_URL>/audio-urls.json`. It maps each video ID to `{url, ts, dur}`. The optional `dur` field is the real length in seconds.
+
+- RSS (`?rss=`) adds an audio attachment (enclosure) only if the matching URL is at most five hours old. If the entry includes `dur`, RSS adds `<itunes:duration>` rounded to whole seconds. No audio file is stored.
+- If `YT_PLAY_TOKEN` is set, the enclosure uses the home server's relay URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`). Otherwise it uses the direct URL. A normal GET to the direct URL can be limited to about 31 KB/s, so a long video can take about 40 seconds to start. The relay reads the audio in Range requests and streams it without saving a file.
+- The audio uses fragmented MP4 (fMP4), which can contain the length twice. Some players, especially on iOS, may show double the real length. The browser uses `itunes:duration` as the real length for display and seeking.
+
+## Listening and reading stats
+
+The browser sends events in batches to `log_events` (owner only). The app adds them to the `events` sheet.
+
+| Event | What it means |
+| --- | --- |
+| `feed_view` | Opened a feed. |
+| `article_open` | Opened an article. |
+| `play` | Played audio. It includes how many seconds the user listened to before stopping. |
+| `scroll` | Scrolled the feed. This is a weaker signal than a click. The browser sends it at most once per visit. |
+| `expand` | Opened an article's full summary with **もっと見る** (Show more). This is a sign of stronger interest in the article. |
+
+The hourly `fetchFeeds` trigger totals up the events once a week and removes raw events older than 90 days. It checks `WEEKLY_ROLLUP_LAST_RUN_AT` rather than using a new trigger. Totals go to `weekly_stats`, with weeks starting Monday in Asia/Tokyo. The totals do not expire. `stats` returns the last 26 weeks and the uncounted events for the current week.
+
+## Sheets
+
+Set the spreadsheet ID with the `SPREADSHEET_ID` script property. Do not put the ID directly in the code.
+
+| Tab | What it stores |
+| --- | --- |
+| `feeds` | The main feed list. Manage it from the web app with listFeeds / saveFeed / deleteFeed / reorderFeeds. The `sort_order` column controls article order: `asc` means oldest first; otherwise, the default is newest first. For an old sheet without this field, the app adds the header on save or during a feed update. |
+| `articles` | The articles. The `id` is a SHA-256 hash of the feed ID and the article GUID or link. `star_override` stores manual star choices only (blank means automatic). `duration_sec` is the video length in seconds, used to skip videos under 90 seconds. Blank means the length is unknown and the video still counts. The app adds the header to old sheets during a feed update. |
+| `owner_sessions` | The app creates this tab and saves token hashes only. More than one device can have a session at the same time. `role` is `owner` or `readonly`. |
+| `events` | Raw listening and reading events. The app creates this tab. Its columns are `ts, type, feed_id, feed_title, article_id, article_title, seconds`. Only `play` uses `seconds`. Events are kept for 90 days. |
+| `weekly_stats` | Weekly totals, kept without a time limit. The app creates this tab. Its columns are `week` (the Monday date in Asia/Tokyo), `feed_id, feed_title, views, opens, plays, seconds, scrolls, expands`. The app adds missing `scrolls` and `expands` headers when it writes weekly totals and treats old values as zero. |
+
+The app removes articles 60 days after it first gets them, or once they fall outside the newest 5,000. It removes raw events older than 90 days after adding them to the weekly totals.
 
 ## API (doPost, JSON)
 
-| action | 引数 | 説明 |
-|---|---|---|
-| `exchange_session` | `idToken` | Google IDトークンを検証し、オーナーセッション (30日) を発行 |
-| `exchange_share` | `shareToken` | 一時アクセスリンクを検証し、読み取り専用セッションを発行 |
-| `list` | `sessionToken`, `limit?` (最大500) | 記事一覧 (新しい順。`isRead` は既読を端末ローカル管理にするため常に `false`。各記事に `star_state` と `starred` が付く)＋フィード一覧 (未読数付き＝サーバー側の記事数)。v2 では主にフィード一覧 (fetchUrl 付き) の取得に使う |
-| `listFeeds` | `sessionToken` (owner) | フィード管理用一覧 (全件、最終取得・未読数付き)。読み取り専用セッションは拒否 |
-| `saveFeed` | `sessionToken` (owner), `feed:{id,title,url,category,sortDirection?}` | フィードの追加・更新。不正な入力は `{ok:false, error:"invalid", message}`。URL変更時は etag/last_modified を消す。`sortDirection` (`asc` / `desc`) は任意で、未指定の更新では既存の並び順を引き継ぐ。YouTube はチャンネルページ URL (`/channel/UC...`・`/@handle`) で登録でき、保存時は `/channel/UC...` 形に寄せる (ハンドルは Data API で解決し、タイトルも補完する)。プレイリスト URL (`/playlist?list=...`) でも登録でき、保存時は余分なクエリを落とした正規形に寄せる |
-| `deleteFeed` | `sessionToken` (owner), `feedId` | フィード行と、その記事をまとめて削除。未知のIDは `{ok:false, error:"not_found"}` |
-| `reorderFeeds` | `sessionToken` (owner), `feedIds:[...]` | フィードの並び順を変更 (表示順＝feedsシートの行順なので、行を並び替えて一括で書き戻す)。現在の全フィードIDと集合が一致しない・重複する場合は `{ok:false, error:"invalid", message}` |
-| `set_star` | `sessionToken` (owner), `id`, `on` | 記事のスターの手動オーバーライドを保存する。`on:true` で付け (その場で音声抽出も依頼する)、`on:false` で外す。未知のIDは `{ok:false, error:"not_found"}` |
-| `log_events` | `sessionToken` (owner), `events:[{type, feed_id, feed_title?, article_id?, article_title?, seconds?, ts?}]` | 視聴イベントを `events` タブへ一括追記し、`{ok:true, saved}` (保存できた件数) を返す。検証 (type は `feed_view` / `article_open` / `play` / `scroll` / `expand` のみ、文字列は ID 128字・タイトル200字で切り捨て、`play` の `seconds` は0以上の数値必須、1リクエスト最大50件) で落ちた行は捨てる。`ts` は解釈できればそれを、無ければ受付時刻を使う |
-| `stats` | `sessionToken` (owner) | `{ok:true, weekly, currentWeek, current}` を返す。`weekly` は `weekly_stats` の直近26週分、`current` は今週分を `events` からその場で集計したもの (どちらも週×フィードの `views` / `opens` / `plays` / `seconds` / `scrolls` / `expands`) |
-| `issueShareLink` | `sessionToken` (owner) | 一時アクセスリンクを発行し、`{ok:true, token, expiresAt}` を返す (TTL 30日)。保存はハッシュのみで、発行のたびに置き換わるため旧リンクは無効になる。平文トークンを返すのはこの応答だけ |
-| `getShareLinkStatus` | `sessionToken` (owner) | 共有リンクの状態を `{ok:true, active, expiresAt}` で返す。有効なリンクが無い・期限切れなら `active:false`、`expiresAt:null` |
-| `revokeShareLink` | `sessionToken` (owner) | 共有リンクの保存レコードを消して即時無効化し、`{ok:true}` を返す |
+| Action | Arguments | What it does |
+| --- | --- | --- |
+| `exchange_session` | `idToken` | Checks the Google ID token and gives the owner a session for 30 days. |
+| `exchange_share` | `shareToken` | Checks a temporary access link and gives a read-only session. |
+| `list` | `sessionToken`, `limit?` (up to 500) | Returns articles newest first. `isRead` is always `false` because read status stays on the device. Each article has `star_state` and `starred`. The response also includes feeds with unread counts, which are the server's article counts. In v2, the main use is to get the feed list with fetchUrl. |
+| `listFeeds` | `sessionToken` (owner) | Returns all feeds for the management screen, with the last fetch and unread counts. Read-only sessions cannot use it. |
+| `saveFeed` | `sessionToken` (owner), `feed:{id,title,url,category,sortDirection?}` | Adds or updates a feed. Invalid input returns `{ok:false, error:"invalid", message}`. If the URL changes, the app clears etag/last_modified. If you leave out `sortDirection` (`asc` / `desc`) when updating, it keeps the old order. For a YouTube channel, pass `/channel/UC...` or `/@handle`. The Data API looks up handles and fills in the title, and the app saves the `/channel/UC...` form. It also accepts `/playlist?list=...` and removes extra query parameters before saving. |
+| `deleteFeed` | `sessionToken` (owner), `feedId` | Deletes the feed row and its articles. An unknown ID returns `{ok:false, error:"not_found"}`. |
+| `reorderFeeds` | `sessionToken` (owner), `feedIds:[...]` | Changes display order by rewriting the rows in the feeds sheet. Send every current feed ID once. Missing, extra, or repeated IDs return `{ok:false, error:"invalid", message}`. |
+| `set_star` | `sessionToken` (owner), `id`, `on` | Saves a manual star choice. `on:true` adds a star and asks for audio at once; `on:false` removes the star. An unknown ID returns `{ok:false, error:"not_found"}`. |
+| `log_events` | `sessionToken` (owner), `events:[{type, feed_id, feed_title?, article_id?, article_title?, seconds?, ts?}]` | Appends events to the `events` sheet and returns `{ok:true, saved}`, where saved is the number of stored events. Send at most 50 per request. Invalid rows are skipped. The allowed types are `feed_view` / `article_open` / `play` / `scroll` / `expand`. IDs are cut to 128 characters and titles to 200. For `play`, `seconds` must be a number of at least zero. The app uses a valid `ts` or falls back to the time it got the request. |
+| `stats` | `sessionToken` (owner) | Returns `{ok:true, weekly, currentWeek, current}`. `weekly` is the last 26 weeks from `weekly_stats`. The app totals this week's `current` values from `events` when you ask. Both group `views` / `opens` / `plays` / `seconds` / `scrolls` / `expands` by week and feed. |
+| `issueShareLink` | `sessionToken` (owner) | Creates a temporary link and returns `{ok:true, token, expiresAt}`. The link lasts 30 days and replaces any old link. The server saves only the hash and returns the plain token only in this response. |
+| `getShareLinkStatus` | `sessionToken` (owner) | Returns `{ok:true, active, expiresAt}`. If the link is missing or expired, it returns `active:false` and `expiresAt:null`. |
+| `revokeShareLink` | `sessionToken` (owner) | Deletes the saved share link right away and returns `{ok:true}`. |
 
-非公開フラグ (`isPrivate` / feeds タブの `is_private` 列) は廃止した。フロントは表示・取得の分岐に使っておらず、入力値も無視されていたため、計算・保存・応答のすべてを取り除き、feeds タブは9列 (id, title, url, category, etag, last_modified, last_fetched_at, last_status, last_error) にした。その後、記事の並び順 (`sort_order`、`asc` のフィードだけ古い順) を末尾に遅延追加し、現在は10列。API では `sortDirection` (`asc` / `desc`) として返す。
+The old private flag (`isPrivate`, or the `is_private` column in feeds) was not used by the frontend, and the server ignored input values. The app no longer calculates, saves, or returns it. The feeds sheet had nine columns after this change: id, title, url, category, etag, last_modified, last_fetched_at, last_status, last_error. The app now adds `sort_order` at the end when needed, so there are ten columns. Only `asc` feeds show oldest first. The API returns this setting as `sortDirection` (`asc` / `desc`).
 
-`doGet` は `{ok:true, service:"reader-gas"}` のヘルスチェックと、YouTube フィードの RSS 2.0 出力 (`?rss=<フィードID>`、対象外のIDは `{ok:false, error:"feed_not_found"}`) を行う。
+### GET requests
 
-`?rss=` は CacheService (スクリプトキャッシュ) で高速化している。生成済みの RSS 本文をフィード別に TTL 20分で載せ、ヒット時はシートを読まずに返す。スターの付け外し (`set_star`)・フィードの保存/削除では対象フィード分を即時に無効化する。あわせて `audio-urls.json` の本文 (実測100KB超のため、1値100KB制限に収まるよう文字列をチャンク分割する) も TTL 10分で載せ、フィードをまたいで取得を使い回す。キャッシュが無い・壊れている環境では従来どおり生成・取得にフォールバックし、応答内容は変わらない。
+`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`). A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`.
 
-認証に失敗した場合は `{ok:false, error:"unauthorized"}`、読み取り専用セッションでの書き込みは `{ok:false, error:"forbidden"}` を返す。
+The app keeps the finished `?rss=` response in CacheService for 20 minutes per feed. On a cache hit, it does not read the sheet. The app clears the affected feed's cache as soon as you add or remove a star (`set_star`), save a feed, or delete one.
 
-## セットアップ
+The app also caches `audio-urls.json` for 10 minutes so different feeds can share one download. The file can exceed 100 KB, so it splits the text to stay under the 100 KB limit per cache value. If the cache is missing or broken, the app gets or builds the data again, with the same response.
 
-### スクリプトプロパティ
+Failed sign-in returns `{ok:false, error:"unauthorized"}`. A read-only session trying to write gets `{ok:false, error:"forbidden"}`.
 
-| 名前 | 必須 | 内容 |
-|---|---|---|
-| `SPREADSHEET_ID` | 必須 | 本番シート `reader` (ステージングは `reader-staging`) のID |
-| `YOUTUBE_API_KEY` | YouTube用 | YouTube Data API v3 のキー。YouTube フィードの取り込みに必須 |
-| `A_ZE_GS_TOKEN` | 音声用 | 音声抽出 (`yt-audio`) の依頼用トークン。サーバーからは発火せず、`list` 応答でオーナーセッションにだけ宛先 (`A_ZE_GS_BASE_URL`) と組で配る (クライアントはメモリにだけ保持する。読み取り専用セッションには配らない) |
-| `YT_PLAY_TOKEN` | 音声用 | 自宅サーバーの音声中継 (`yt-play`) の合言葉。設定すると `?rss=` の enclosure が中継 URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`) になる。未設定・空なら従来の直接 URL のまま |
-| `A_ZE_GS_BASE_URL` | 音声用 | 自宅サーバーの公開ホスト (音声用) のベース URL (末尾スラッシュなし)。`audio-urls.json` の取得先で、`list` 応答でオーナーセッションへ配る抽出依頼の宛先も兼ねる。ホスト名はコードに直書きせずこのプロパティから読む。未設定なら取得を省き、RSS は enclosure 無しで配信する |
-| `Y_ZE_GS_BASE_URL` | 音声用 | 自宅サーバーの公開ホスト (中継用) のベース URL (末尾スラッシュなし)。音声中継 URL の組み立てに使う。未設定なら中継 URL を組み立てず、直接 URL のままにする |
-| `GOOGLE_CLIENT_ID` | 任意 | 設定すると IDトークンの `aud` をピン留めする (tweet-gas と同じ) |
-| `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | 発行時に自動 | 一時アクセスリンクのハッシュ (SHA-256) と期限。`exchange_share` の検証が読み、`issueShareLink` が書き、`revokeShareLink` が消す。手動で設定する必要はない |
-| `WEEKLY_ROLLUP_LAST_RUN_AT` | 自動 | 視聴ログの週次集計の最終実行時刻 (ミリ秒)。`fetchFeeds` に相乗りする集計ゲートが読み書きする。手動で設定する必要はない |
+## Setup
 
-プロパティが設定画面で保存できない場合は、一時ファイルから `PropertiesService.getScriptProperties().setProperty(...)` を1回実行して設定し、設定画面を新しいタブで開き直して残っていることを確認する (既存の回避手順)。
+### Script properties
 
-### 初回だけ手動で実行する関数
+| Name | When needed | What it is for |
+| --- | --- | --- |
+| `SPREADSHEET_ID` | Required | The ID of the production `reader` spreadsheet, or `reader-staging` in staging. |
+| `YOUTUBE_API_KEY` | YouTube | The YouTube Data API v3 key. Required to fetch YouTube items. |
+| `A_ZE_GS_TOKEN` | Audio | The token for `yt-audio` requests. The server does not send these requests. Its `list` response shares this token with `A_ZE_GS_BASE_URL` only for owner sessions. The browser keeps them in memory. Read-only sessions do not get them. |
+| `YT_PLAY_TOKEN` | Audio | The token for the home server's `yt-play` relay. If set, the `?rss=` enclosure uses the relay URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`). If missing or empty, RSS keeps the direct URL. |
+| `A_ZE_GS_BASE_URL` | Audio | The base URL of the home server's public audio host, with no trailing slash. The app gets `audio-urls.json` here and sends this address to owner sessions in `list` for audio requests. The app reads this property instead of storing the host in code. If missing, it skips the download and serves RSS without enclosures. |
+| `Y_ZE_GS_BASE_URL` | Audio | The base URL of the public relay host, with no trailing slash. The app uses it to build relay URLs. If missing, it keeps the direct URL. |
+| `GOOGLE_CLIENT_ID` | Optional | If set, the app requires this `aud` in ID tokens, like tweet-gas. |
+| `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | Set when a link is created | The SHA-256 hash and expiry time of the temporary access link. `exchange_share` reads them, `issueShareLink` writes them, and `revokeShareLink` deletes them. Do not set them by hand. |
+| `WEEKLY_ROLLUP_LAST_RUN_AT` | Set by the app | The last weekly stats run time, in milliseconds. The weekly check in `fetchFeeds` reads and writes it. Do not set it by hand. |
 
-1. `setupFetchTrigger` — `fetchFeeds` の毎時トリガーを (再) 登録する
-2. `syncYouTubeSubscriptions` — YouTube 連携サービスの初回認可としてエディタで1回実行し、YouTube スコープ (`youtube.readonly`) を許可する。認可が古いスコープ集合のまま残って連携サービスが権限エラーになる場合は、Google アカウントの「サードパーティ製のアプリとサービス」からこのプロジェクトの連携を一度削除し、再実行して許可し直す
-3. 動作確認として `fetchFeeds` を1回実行し、`feeds` の `last_status` と `articles` の追記を確認する
-4. デプロイ後は匿名アクセスで `/exec` (GET) が `{ok:true, service:"reader-gas"}` を返すことを必ず確認する (`appsscript.json` の `webapp.access` は `ANYONE_ANONYMOUS`)
+If the settings page does not save a property, run `PropertiesService.getScriptProperties().setProperty(...)` once from a temporary file. Open the settings page in a new tab and check that the property is still there.
 
-### 一時アクセスリンク
+### Run these functions once
 
-オーナーが `issueShareLink` で発行する (TTL 30日)。フロントはリンクを `#share=<トークン>` で受け取り、`exchange_share` で読み取り専用セッションに交換する。保存はスクリプトプロパティ `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` の単一レコードで、トークンの平文は保存せず SHA-256 ハッシュだけを置く。発行のたびにレコードを置き換えるため旧リンクは無効になり、`revokeShareLink` で即時無効化もできる。状態は `getShareLinkStatus` で確認する。検証経路 (`exchange_share` → `validateShareToken`) は従来どおりで、保存形式も従来と同じプロパティのため、移行は不要で既存リンクもそのまま有効。
+1. Run `setupFetchTrigger` to set up or reset the hourly `fetchFeeds` trigger.
+2. Run `syncYouTubeSubscriptions` once from the editor and grant the `youtube.readonly` scope for the YouTube Advanced Service. If it gets a permission error because Google kept an older set of scopes, remove this project's access in the Google Account page **サードパーティ製のアプリとサービス** (Third-party apps and services). Then run the function and grant access again.
+3. Run `fetchFeeds` once to check it. Look at `last_status` in `feeds` and check that new items were added to `articles`.
+4. After deploying, open `/exec` with GET as an anonymous user and check for `{ok:true, service:"reader-gas"}`. In `appsscript.json`, `webapp.access` is `ANYONE_ANONYMOUS`.
 
-## 開発
+### Temporary access links
+
+The owner makes a link with `issueShareLink`. It lasts 30 days. The frontend gets `#share=<トークン>` and calls `exchange_share` to get a read-only session. The server keeps one record in `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT`. It stores only the token's SHA-256 hash, not the plain token.
+
+A new link replaces the record and turns off the old link. Use `revokeShareLink` to turn it off at once or `getShareLinkStatus` to check it. The check still goes from `exchange_share` to `validateShareToken`. The stored properties are also unchanged, so there is no migration and existing links still work.
+
+## Development
 
 ```sh
 npm test   # node build.js && node --test test/main.test.js test/abnormal.test.js test/property.test.js
 npm run build
-npm run smoke   # 本番 /exec のスモークチェック (下記)
+npm run smoke   # Check the production /exec (see below)
 ```
 
-- `src/main.js` の最後の `export { ... };` は必ず1行で書く (`build.js` が正規表現で除去して `dist/Code.gs` を作る)
-- サーバー側ではフィード XML を解析しない (RSS/Atom の解析はクライアント側)。YouTube は Data API の JSON を使う
+- Keep the final `export { ... };` in `src/main.js` on one line. `build.js` removes it with a regular expression before writing `dist/Code.gs`.
+- The server does not parse feed XML. The browser parses RSS and Atom. YouTube uses JSON from the Data API.
 
-### デプロイ後のスモークチェック
+### Check a deployment
 
-`npm run smoke` (`scripts/smoke.mjs`) が、デプロイ後の確認を担う。本番の `/exec` を匿名で叩き、ヘルス応答 (`{ok:true, service:"reader-gas"}`)、YouTube フィードの RSS 出力 (`?rss=85ce0e8df21fc1c6` (rakutentech のハッシュ ID) に item と guid があること)、実在する非 YouTube フィードと未知 ID の `feed_not_found`、セッション無し `list` の `unauthorized` を確認する。1件でも外れたら終了コード 1 で終わる。対象 URL は環境変数 `READER_GAS_EXEC_URL` で差し替えできる (未設定時は本番 URL)。
+`npm run smoke` (`scripts/smoke.mjs`) calls the production `/exec` as an anonymous user. It checks these results:
+
+- The health check is `{ok:true, service:"reader-gas"}`.
+- A YouTube feed has both an item and a GUID: `?rss=85ce0e8df21fc1c6` (the rakutentech feed's hash ID).
+- An existing non-YouTube feed and an unknown ID both give `feed_not_found`.
+- `list` without a session gives `unauthorized`.
+
+The check exits with code 1 if any check fails. Set `READER_GAS_EXEC_URL` to test another URL. If unset, it uses production.
 
 ## CI
 
-GitHub Secrets: `CLASPRC_JSON`, `SCRIPT_ID`, `DEPLOYMENT_ID`, `STAGING_SCRIPT_ID`, `STAGING_DEPLOYMENT_ID`
+GitHub secrets: `CLASPRC_JSON`, `SCRIPT_ID`, `DEPLOYMENT_ID`, `STAGING_SCRIPT_ID`, `STAGING_DEPLOYMENT_ID`.
 
-ワークフローは `.github/workflows/node.yaml` (他の -gas リポジトリと同型)。GitHub MCP では push できないため、変更が必要なときはブラウザで編集すること。main 以外のブランチへの push でステージングへ、main へのマージで本番へデプロイされる。
+The workflow is `.github/workflows/node.yaml`, like the other Apps Script repositories. If you need to change it, edit it in a browser because GitHub MCP cannot push that change. Pushes to a branch other than main deploy to staging. Merges to main deploy to production.
