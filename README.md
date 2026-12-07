@@ -24,11 +24,13 @@ The playlist is the source of truth. The app removes articles that are not in th
 
 ## YouTube audio
 
-### How the browser requests audio
+### How audio requests work
 
-Audio extraction runs as a separate job, like ogp. Since December 2026, the browser (reader) has sent the requests. In the old setup, the hourly job and set_star sent them from Apps Script. When Apps Script hit its daily UrlFetch limit, the whole feed update stopped.
+Audio extraction runs as a separate job, like ogp. Both Apps Script and the browser (reader) send requests to the home server's public `yt-audio` command. Duplicate requests are absorbed by the home server.
 
-On a background refresh or when you add a star, the browser sends a request straight to the home server's public `yt-audio` command for each starred video with a missing or old audio URL. The `list` response sends the command URL and token only to owner sessions. The browser keeps them only in memory. They are no longer passed at build time, so the public bundle does not contain them. The Apps Script backend decides which items count as starred and returns audio URLs that are ready.
+The hourly Apps Script job requests each starred video whose audio URL is missing or old, up to 200 videos per run. Manual stars come first. `set_star` also sends a request at once when a star is added. This keeps audio ready overnight, so videos can play as soon as the app opens in the morning.
+
+The browser still sends requests on a background refresh or when you add a star. This is a fallback if Apps Script cannot send requests, for example when it reaches its daily UrlFetch limit. The `list` response sends the command URL and token only to owner sessions. The browser keeps them only in memory. They are no longer passed at build time, so the public bundle does not contain them. The Apps Script backend decides which items count as starred and returns audio URLs that are ready.
 
 ### Which videos get audio
 
@@ -123,9 +125,9 @@ Failed sign-in returns `{ok:false, error:"unauthorized"}`. A read-only session t
 | --- | --- | --- |
 | `SPREADSHEET_ID` | Required | The ID of the production `reader` spreadsheet, or `reader-staging` in staging. |
 | `YOUTUBE_API_KEY` | YouTube | The YouTube Data API v3 key. Required to fetch YouTube items. |
-| `A_ZE_GS_TOKEN` | Audio | The token for `yt-audio` requests. The server does not send these requests. Its `list` response shares this token with `A_ZE_GS_BASE_URL` only for owner sessions. The browser keeps them in memory. Read-only sessions do not get them. |
+| `A_ZE_GS_TOKEN` | Audio | The token for `yt-audio` requests. The server uses it for its own requests. Its `list` response also shares this token with `A_ZE_GS_BASE_URL` only for owner sessions. The browser keeps them in memory. Read-only sessions do not get them. |
 | `YT_PLAY_TOKEN` | Audio | The token for the home server's `yt-play` relay. If set, the `?rss=` enclosure uses the relay URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`). If missing or empty, RSS keeps the direct URL. |
-| `A_ZE_GS_BASE_URL` | Audio | The base URL of the home server's public audio host, with no trailing slash. The app gets `audio-urls.json` here and sends this address to owner sessions in `list` for audio requests. The app reads this property instead of storing the host in code. If missing, it skips the download and serves RSS without enclosures. |
+| `A_ZE_GS_BASE_URL` | Audio | The base URL of the home server's public audio host, with no trailing slash. The app gets `audio-urls.json` here, sends its own `yt-audio` requests here, and sends this address to owner sessions in `list` for browser audio requests. The app reads this property instead of storing the host in code. If missing, it skips the download and serves RSS without enclosures. |
 | `Y_ZE_GS_BASE_URL` | Audio | The base URL of the public relay host, with no trailing slash. The app uses it to build relay URLs. If missing, it keeps the direct URL. |
 | `GOOGLE_CLIENT_ID` | Optional | If set, the app requires this `aud` in ID tokens, like tweet-gas. |
 | `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | Set when a link is created | The SHA-256 hash and expiry time of the temporary access link. `exchange_share` reads them, `issueShareLink` writes them, and `revokeShareLink` deletes them. Do not set them by hand. |
