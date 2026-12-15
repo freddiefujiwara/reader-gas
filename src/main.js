@@ -3021,9 +3021,13 @@ function applyReadStateChanges(rows, changes, receivedAtIso) {
 // pull の応答計画を立てる純関数。since (前回の透かし) が無い・
 // 解釈できない・保持期間 (180日) より古い場合は全行を full として
 // 返す。差分は received_at が since より後の行。いずれも received_at
-// 昇順で最大 READ_SYNC_MAX_PULL 件までで、透かしは返した最後の行の
-// received_at (0件ならサーバー現在時刻)。上限で打ち切った残りは
-// 透かしが進むため次回の差分 pull で届く。
+// 昇順で READ_SYNC_MAX_PULL 件を目安に返し、透かしは返した最後の行の
+// received_at (0件ならサーバー現在時刻)。
+// ページ境界では同一 received_at のまとまりを切らない。push は最大
+// 200件が同一 received_at で保存されるため、境界がその途中に来ると
+// 次回の「since より後」から残りが外れて永久に届かなくなる。500件目
+// 以降も同じ received_at が続く間は含めるので、ページは最大で
+// 上限+199件程度になる。
 function planReadStatesPull(rows, since, nowIso) {
   const nowMs = Date.parse(nowIso || '') || Date.now();
   const sinceMs = typeof since === 'string' && since ? Date.parse(since) : NaN;
@@ -3038,7 +3042,15 @@ function planReadStatesPull(rows, since, nowIso) {
   const matched = full
     ? sorted
     : sorted.filter((r) => cellIso(r && r.received_at) > sinceIso);
-  const page = matched.slice(0, READ_SYNC_MAX_PULL);
+  let pageEnd = Math.min(matched.length, READ_SYNC_MAX_PULL);
+  if (pageEnd > 0) {
+    const boundaryReceivedAt = cellIso(matched[pageEnd - 1].received_at);
+    while (pageEnd < matched.length
+      && cellIso(matched[pageEnd].received_at) === boundaryReceivedAt) {
+      pageEnd += 1;
+    }
+  }
+  const page = matched.slice(0, pageEnd);
   const states = page.map((r) => ({
     article_id: asText(r.article_id),
     is_read: isTruthy(r.is_read),
