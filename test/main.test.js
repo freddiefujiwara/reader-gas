@@ -5604,6 +5604,35 @@ test('planReadStatesPull: since が無い・読めない・180日より古い場
   assert.deepEqual(planReadStatesPull([], null, now), { states: [], watermark: now, full: true });
 });
 
+test('planReadStatesPull: ページ境界で同一 received_at のまとまりを切らない', () => {
+  const rows = [];
+  const batchReceivedAt = '2026-12-03T01:00:00.000Z';
+  // 450件の後に、同一 received_at の200件が続く。500件で切ると
+  // 同じ時刻の残り150件が次回の差分から外れてしまう。
+  for (let i = 0; i < 450; i++) {
+    const ts = new Date(Date.parse('2026-12-03T00:00:00.000Z') + i * 1000).toISOString();
+    rows.push({ article_id: 'art-' + i, is_read: 1, updated_at: ts, received_at: ts });
+  }
+  for (let i = 450; i < 650; i++) {
+    rows.push({
+      article_id: 'art-' + i, is_read: 1,
+      updated_at: '2026-12-03T00:30:00.000Z', received_at: batchReceivedAt,
+    });
+  }
+  rows.push({
+    article_id: 'art-650', is_read: 1,
+    updated_at: '2026-12-03T01:30:00.000Z', received_at: '2026-12-03T02:00:00.000Z',
+  });
+  const now = '2026-12-04T00:00:00.000Z';
+  const first = planReadStatesPull(rows, null, now);
+  assert.equal(first.states.length, 650);
+  assert.equal(first.watermark, batchReceivedAt);
+  const rest = planReadStatesPull(rows, first.watermark, now);
+  assert.deepEqual(rest.states.map((s) => s.article_id), ['art-650']);
+  const delivered = new Set([...first.states, ...rest.states].map((s) => s.article_id));
+  assert.equal(delivered.size, rows.length);
+});
+
 test('planReadStatesPull: 上限500件で打ち切り、透かしを進めて残りを次回に回す', () => {
   const rows = [];
   for (let i = 0; i < 600; i++) {
