@@ -352,7 +352,7 @@ const EVENT_PRUNE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const READ_STATES_SHEET_NAME = 'read_states';
 const READ_STATES_HEADERS = ['article_id', 'is_read', 'updated_at', 'received_at'];
 const READ_SYNC_MAX_CHANGES_PER_REQUEST = 200;
-const READ_SYNC_MAX_PULL = 500;
+const READ_SYNC_MAX_PULL = 5000; // 全件取り直しの往復を減らす (応答は約0.7MB)
 const READ_SYNC_ID_MAX_CHARS = 128;
 const READ_SYNC_FUTURE_CLAMP_MS = 24 * 60 * 60 * 1000;
 const READ_STATES_RETENTION_DAYS = 180;
@@ -3260,7 +3260,7 @@ function applyReadStateChanges(rows, changes, receivedAtIso) {
 // received_at (0件ならサーバー現在時刻)。
 // ページ境界では同一 received_at のまとまりを切らない。push は最大
 // 200件が同一 received_at で保存されるため、境界がその途中に来ると
-// 次回の「since より後」から残りが外れて永久に届かなくなる。500件目
+// 次回の「since より後」から残りが外れて永久に届かなくなる。5000件目
 // 以降も同じ received_at が続く間は含めるので、ページは最大で
 // 上限+199件程度になる。
 function planReadStatesPull(rows, since, nowIso) {

@@ -5606,48 +5606,48 @@ test('planReadStatesPull: since が無い・読めない・180日より古い場
 
 test('planReadStatesPull: ページ境界で同一 received_at のまとまりを切らない', () => {
   const rows = [];
-  const batchReceivedAt = '2026-12-03T01:00:00.000Z';
-  // 450件の後に、同一 received_at の200件が続く。500件で切ると
+  const batchReceivedAt = '2026-12-03T02:00:00.000Z';
+  // 4950件の後に、同一 received_at の200件が続く。5000件で切ると
   // 同じ時刻の残り150件が次回の差分から外れてしまう。
-  for (let i = 0; i < 450; i++) {
+  for (let i = 0; i < 4950; i++) {
     const ts = new Date(Date.parse('2026-12-03T00:00:00.000Z') + i * 1000).toISOString();
     rows.push({ article_id: 'art-' + i, is_read: 1, updated_at: ts, received_at: ts });
   }
-  for (let i = 450; i < 650; i++) {
+  for (let i = 4950; i < 5150; i++) {
     rows.push({
       article_id: 'art-' + i, is_read: 1,
-      updated_at: '2026-12-03T00:30:00.000Z', received_at: batchReceivedAt,
+      updated_at: '2026-12-03T01:30:00.000Z', received_at: batchReceivedAt,
     });
   }
   rows.push({
-    article_id: 'art-650', is_read: 1,
-    updated_at: '2026-12-03T01:30:00.000Z', received_at: '2026-12-03T02:00:00.000Z',
+    article_id: 'art-5150', is_read: 1,
+    updated_at: '2026-12-03T02:30:00.000Z', received_at: '2026-12-03T03:00:00.000Z',
   });
   const now = '2026-12-04T00:00:00.000Z';
   const first = planReadStatesPull(rows, null, now);
-  assert.equal(first.states.length, 650);
+  assert.equal(first.states.length, 5150);
   assert.equal(first.watermark, batchReceivedAt);
   const rest = planReadStatesPull(rows, first.watermark, now);
-  assert.deepEqual(rest.states.map((s) => s.article_id), ['art-650']);
+  assert.deepEqual(rest.states.map((s) => s.article_id), ['art-5150']);
   const delivered = new Set([...first.states, ...rest.states].map((s) => s.article_id));
   assert.equal(delivered.size, rows.length);
 });
 
-test('planReadStatesPull: 上限500件で打ち切り、透かしを進めて残りを次回に回す', () => {
+test('planReadStatesPull: 上限5000件で打ち切り、透かしを進めて残りを次回に回す', () => {
   const rows = [];
-  for (let i = 0; i < 600; i++) {
+  for (let i = 0; i < 5100; i++) {
     const ts = new Date(Date.parse('2026-12-03T00:00:00.000Z') + i * 1000).toISOString();
     rows.push({ article_id: 'art-' + i, is_read: 1, updated_at: ts, received_at: ts });
   }
   const now = '2026-12-04T00:00:00.000Z';
   const first = planReadStatesPull(rows, null, now);
   assert.equal(first.full, true);
-  assert.equal(first.states.length, 500);
-  assert.equal(first.watermark, rows[499].received_at);
+  assert.equal(first.states.length, 5000);
+  assert.equal(first.watermark, rows[4999].received_at);
   const rest = planReadStatesPull(rows, first.watermark, now);
   assert.equal(rest.full, false);
   assert.equal(rest.states.length, 100);
-  assert.equal(rest.states[0].article_id, 'art-500');
+  assert.equal(rest.states[0].article_id, 'art-5000');
 });
 
 test('handleSyncReadStates: read_states タブを遅延作成し、push した状態が pull で返る', () => {
