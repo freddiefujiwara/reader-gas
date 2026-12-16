@@ -21,6 +21,8 @@ import {
   filterArticles,
   buildListPayload,
   audioTriggerConfig,
+  treemapUrlFromResponse,
+  fetchAppSwitcherOverrides,
   selectFetchTargets,
   youtubeChannelIdFromUrl,
   youtubeFeedUrlFromChannelId,
@@ -1312,6 +1314,12 @@ test('buildListPayload: フィードに enabled は付かない (廃止)', () =>
     getScriptProperties: () => ({ getProperty: (k) => (k === 'SPREADSHEET_ID' ? 'fake-id' : null) }),
   };
   globalThis.SpreadsheetApp = { openById: () => ss };
+  globalThis.UrlFetchApp = {
+    fetch: () => ({
+      getResponseCode: () => 200,
+      getContentText: () => '{"ok":true,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}',
+    }),
+  };
   try {
     const payload = buildListPayload({});
     assert.equal(payload.ok, true);
@@ -1815,6 +1823,12 @@ test('buildListPayload: scope=stars では記事が id とスター状態だけ�
     getScriptProperties: () => ({ getProperty: (k) => (k === 'SPREADSHEET_ID' ? 'fake-id' : null) }),
   };
   globalThis.SpreadsheetApp = { openById: () => ss };
+  globalThis.UrlFetchApp = {
+    fetch: () => ({
+      getResponseCode: () => 200,
+      getContentText: () => '{"ok":true,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}',
+    }),
+  };
   try {
     const payload = buildListPayload({ scope: 'stars' });
     assert.equal(payload.articles.length, 2);
@@ -1849,6 +1863,81 @@ test('audioTriggerConfig: 宛先とトークンが揃ったときだけ配布形
   assert.equal(audioTriggerConfig(undefined, undefined), null);
 });
 
+test('treemapUrlFromResponse: asset-gas の応答から構成図 URL だけを通す', () => {
+  assert.equal(
+    treemapUrlFromResponse('{"ok":true,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}'),
+    'https://freddiefujiwara.com/portfolio-treemap/DUMMY'
+  );
+  assert.equal(treemapUrlFromResponse(''), '');
+  assert.equal(treemapUrlFromResponse(null), '');
+  assert.equal(treemapUrlFromResponse('not json'), '');
+  assert.equal(treemapUrlFromResponse('{"ok":false,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}'), '');
+  assert.equal(treemapUrlFromResponse('{"ok":true,"url":"https://example.com/portfolio-treemap/DUMMY"}'), '');
+  assert.equal(treemapUrlFromResponse('{"ok":true,"url":""}'), '');
+});
+
+test('fetchAppSwitcherOverrides: asset-gas から取得し6時間キャッシュ、失敗は10分覚える', () => {
+  const props = {
+    ASSET_GAS_EXEC_URL: 'https://script.example/exec',
+    TREEMAP_LINK_TOKEN: 'dummy-token',
+  };
+  const store = new Map();
+  const puts = [];
+  let fetchCount = 0;
+  let fetchFails = false;
+  globalThis.PropertiesService = {
+    getScriptProperties: () => ({ getProperty: (k) => (k in props ? props[k] : null) }),
+  };
+  globalThis.CacheService = {
+    getScriptCache: () => ({
+      get: (k) => (store.has(k) ? store.get(k) : null),
+      put: (k, v, ttl) => { puts.push([k, ttl]); store.set(k, v); },
+    }),
+  };
+  globalThis.UrlFetchApp = {
+    fetch: (url) => {
+      fetchCount += 1;
+      assert.ok(url.startsWith('https://script.example/exec?action=treemap_url&token='));
+      if (fetchFails) throw new Error('down');
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => '{"ok":true,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}',
+      };
+    },
+  };
+  try {
+    assert.deepEqual(fetchAppSwitcherOverrides(), {
+      'portfolio-treemap': 'https://freddiefujiwara.com/portfolio-treemap/DUMMY',
+    });
+    assert.equal(fetchCount, 1);
+    assert.deepEqual(puts, [['app-switcher:treemap-url:v1', 21600]]);
+    // 2回目はキャッシュから返し、asset-gas を叩かない。
+    assert.deepEqual(fetchAppSwitcherOverrides(), {
+      'portfolio-treemap': 'https://freddiefujiwara.com/portfolio-treemap/DUMMY',
+    });
+    assert.equal(fetchCount, 1);
+    // 失敗時は空で、失敗を10分キャッシュして連続取得を避ける。
+    store.clear();
+    puts.length = 0;
+    fetchFails = true;
+    assert.deepEqual(fetchAppSwitcherOverrides(), {});
+    assert.equal(fetchCount, 2);
+    assert.deepEqual(puts, [['app-switcher:treemap-url:v1', 600]]);
+    assert.deepEqual(fetchAppSwitcherOverrides(), {});
+    assert.equal(fetchCount, 2);
+    // プロパティ未設定なら取得自体をしない。
+    store.clear();
+    delete props.TREEMAP_LINK_TOKEN;
+    fetchFails = false;
+    assert.deepEqual(fetchAppSwitcherOverrides(), {});
+    assert.equal(fetchCount, 2);
+  } finally {
+    delete globalThis.PropertiesService;
+    delete globalThis.CacheService;
+    delete globalThis.UrlFetchApp;
+  }
+});
+
 test('buildListPayload: 音声抽出の依頼設定はオーナー指定のときだけ含まれる', () => {
   const tables = {
     feeds: [
@@ -1870,28 +1959,42 @@ test('buildListPayload: 音声抽出の依頼設定はオーナー指定のと�
   const props = {
     SPREADSHEET_ID: 'fake-id',
     A_ZE_GS_BASE_URL: 'https://ze.example',
+    ASSET_GAS_EXEC_URL: 'https://script.example/exec',
+    TREEMAP_LINK_TOKEN: 'dummy-token',
     A_ZE_GS_TOKEN: 'token-1',
   };
   globalThis.PropertiesService = {
     getScriptProperties: () => ({ getProperty: (k) => (k in props ? props[k] : null) }),
   };
   globalThis.SpreadsheetApp = { openById: () => ss };
+  globalThis.UrlFetchApp = {
+    fetch: () => ({
+      getResponseCode: () => 200,
+      getContentText: () => '{"ok":true,"url":"https://freddiefujiwara.com/portfolio-treemap/DUMMY"}',
+    }),
+  };
   try {
     // オーナー (includeAudioTrigger) では設定が含まれる。
     const owner = buildListPayload({}, { includeAudioTrigger: true });
     assert.deepEqual(owner.audioTrigger, { baseUrl: 'https://ze.example', token: 'token-1' });
+    assert.deepEqual(owner.appSwitcherOverrides, { 'portfolio-treemap': 'https://freddiefujiwara.com/portfolio-treemap/DUMMY' });
     // 読み取り専用 (フラグなし・false) では、プロパティがあっても出さない。
     assert.ok(!('audioTrigger' in buildListPayload({})));
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({})));
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: false })));
     assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: false })));
     // プロパティ未設定なら、オーナーでも含めない。
     delete props.A_ZE_GS_TOKEN;
     assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: true })));
+    delete props.TREEMAP_LINK_TOKEN;
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: true })));
     delete props.A_ZE_GS_BASE_URL;
     props.A_ZE_GS_TOKEN = 'token-1';
     assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: true })));
   } finally {
     delete globalThis.PropertiesService;
     delete globalThis.SpreadsheetApp;
+    delete globalThis.UrlFetchApp;
   }
 });
 
