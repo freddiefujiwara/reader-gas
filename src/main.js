@@ -806,6 +806,71 @@ function audioTriggerConfig(baseUrl, token) {
   if (!base || !tok) return null;
   return { baseUrl: base, token: tok };
 }
+// アプリ切り替えリンクの上書き: 構成図 (portfolio-treemap) の
+// 状態埋め込み URL は公開リポジトリへ入れないため、マスター
+// データを持つ asset-gas の action=treemap_url から取得し、
+// list 応答でオーナーセッションにだけ配る。asset-gas 側の
+// 合言葉 (TREEMAP_LINK_TOKEN) と宛先 (ASSET_GAS_EXEC_URL) は
+// スクリプトプロパティ。保有は数ヶ月に一度しか変わらない
+// ため、取得結果は CacheService に上限の6時間キャッシュし
+// (asset-gas 側も同じ TTL でキャッシュする)、list のたびに
+// asset-gas を叩かない。取得失敗時は従来 URL (状態なし) に
+// 落とし、失敗自体も10分だけ覚えて連続取得を避ける。
+const TREEMAP_URL_CACHE_KEY = 'app-switcher:treemap-url:v1';
+const TREEMAP_URL_CACHE_TTL_SEC = 21600;
+const TREEMAP_URL_NEGATIVE_CACHE_TTL_SEC = 600;
+const TREEMAP_URL_PREFIX = 'https://freddiefujiwara.com/portfolio-treemap/';
+
+// asset-gas の treemap_url 応答本文から構成図 URL を取り出す
+// (純関数)。ok でない・形が違う・想定外の宛先は空文字。
+function treemapUrlFromResponse(jsonText) {
+  let data;
+  try { data = JSON.parse(String(jsonText || '')); } catch (e) { return ''; }
+  if (!data || typeof data !== 'object' || data.ok !== true) return '';
+  const url = String(data.url || '').trim();
+  if (!url.startsWith(TREEMAP_URL_PREFIX) || /\s/.test(url)) return '';
+  return url;
+}
+
+// 構成図リンクの上書き { 'portfolio-treemap': url } を返す。
+// プロパティ未設定・取得失敗・応答不正は空オブジェクト。
+function fetchAppSwitcherOverrides() {
+  const cache = scriptCache();
+  if (cache) {
+    try {
+      const cached = cache.get(TREEMAP_URL_CACHE_KEY);
+      if (cached === 'none') return {};
+      if (cached && cached.startsWith(TREEMAP_URL_PREFIX)) {
+        return { 'portfolio-treemap': cached };
+      }
+    } catch (e) { /* キャッシュが読めなければ取得し直す */ }
+  }
+  let url = '';
+  try {
+    const execUrl = String(scriptProperty('ASSET_GAS_EXEC_URL') || '').trim();
+    const token = String(scriptProperty('TREEMAP_LINK_TOKEN') || '').trim();
+    if (execUrl && token) {
+      const sep = execUrl.includes('?') ? '&' : '?';
+      const res = UrlFetchApp.fetch(
+        execUrl + sep + 'action=treemap_url&token=' + encodeURIComponent(token),
+        { method: 'get', muteHttpExceptions: true }
+      );
+      if (res.getResponseCode() === 200) {
+        url = treemapUrlFromResponse(res.getContentText());
+      }
+    }
+  } catch (e) {
+    url = '';
+  }
+  if (cache) {
+    try {
+      if (url) cache.put(TREEMAP_URL_CACHE_KEY, url, TREEMAP_URL_CACHE_TTL_SEC);
+      else cache.put(TREEMAP_URL_CACHE_KEY, 'none', TREEMAP_URL_NEGATIVE_CACHE_TTL_SEC);
+    } catch (e) { /* 書けなければ次回も取得するだけ */ }
+  }
+  return url ? { 'portfolio-treemap': url } : {};
+}
+
 
 // audio-urls.json の本文を videoId -> { url, ts, dur? } のマップとして
 // 読む (純関数)。JSON でない・オブジェクトでない場合は空マップにする。
@@ -2042,6 +2107,16 @@ function buildListPayload(body, opts = {}) {
     }
     const cfg = audioTriggerConfig(scriptBaseUrl('A_ZE_GS_BASE_URL'), rawToken);
     if (cfg) payload.audioTrigger = cfg;
+    // アプリ切り替えリンクの上書き (構成図の状態埋め込み URL) も
+    // オーナーだけに配る。asset-gas から取得し6時間キャッシュする。
+    // 取得できなければ付けない (従来 URL のまま)。
+    let overrides = {};
+    try {
+      overrides = fetchAppSwitcherOverrides();
+    } catch (e) {
+      overrides = {};
+    }
+    if (Object.keys(overrides).length) payload.appSwitcherOverrides = overrides;
   }
   return payload;
 }
@@ -3229,4 +3304,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, doGet, doPost };
