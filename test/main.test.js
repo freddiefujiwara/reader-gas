@@ -5993,3 +5993,55 @@ test('buildStatusboardSummary: read_states が無ければ全記事が未読に�
     assert.equal(ss.sheets['read_states'], undefined);
   } finally { restore(); }
 });
+
+test('doGet: ?action=statusboard_summary&token= は doPost と同じ要約を返し、シートを変えない', () => {
+  const ss = new FakeSpreadsheet({
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+      ['art-2', 'feed-1', 'ダミー記事2', 'https://example.com/2', '', '', '', ''],
+      ['art-3', 'feed-1', 'ダミー記事3', 'https://example.com/3', '', '', '', ''],
+    ],
+    read_states: [READ_STATES_HEADERS_ROW,
+      ['art-1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'],
+      ['art-2', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'],
+    ],
+  });
+  const restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
+  const get = (parameter) => JSON.parse(doGet({ parameter }).getContent());
+  try {
+    const before = JSON.stringify(Object.values(ss.sheets).map((s) => s.rows));
+    const out = get({ action: 'statusboard_summary', token: 'dummy-token' });
+    assert.equal(out.ok, true);
+    assert.equal(out.unread, 2);
+    assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'unread']);
+    // 認証失敗は { ok: false } のみ。セッションだけでは通らない
+    assert.deepEqual(get({ action: 'statusboard_summary', token: 'wrong-token' }), { ok: false });
+    assert.deepEqual(get({ action: 'statusboard_summary' }), { ok: false });
+    const owner = issueSession('owner');
+    assert.deepEqual(get({ action: 'statusboard_summary', sessionToken: owner.sessionToken }), { ok: false });
+    assert.deepEqual(get({ action: 'statusboard_summary', token: owner.sessionToken }), { ok: false });
+    // 既存の doGet 挙動は変えない: action 無指定はヘルス応答
+    assert.deepEqual(get({}), { ok: true, service: 'reader-gas' });
+    assert.deepEqual(get({ action: 'unknown_action', token: 'dummy-token' }), { ok: true, service: 'reader-gas' });
+    // 読み取り専用: 既存シートは変わらない (owner_sessions の作成は issueSession 分)
+    const after = JSON.stringify([ss.sheets['articles'].rows, ss.sheets['read_states'].rows]);
+    assert.equal(after, JSON.stringify(JSON.parse(before)));
+  } finally { restore(); }
+});
+
+test('doGet: statusboard_summary は STATUSBOARD_TOKEN 未設定なら fail closed で、read_states を作らない', () => {
+  const ss = new FakeSpreadsheet({
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+    ],
+  });
+  const restore = installSpreadsheet(ss);
+  try {
+    assert.deepEqual(
+      JSON.parse(doGet({ parameter: { action: 'statusboard_summary', token: 'dummy-token' } }).getContent()),
+      { ok: false }
+    );
+    assert.equal(ss.sheets['read_states'], undefined);
+  } finally { restore(); }
+});
