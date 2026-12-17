@@ -26,6 +26,10 @@ import {
 // その後、記事の並び順 (sort_order: 'asc' のフィードだけ古い順) を
 // 末尾に遅延追加し、現在は全10列。
 // フロントは表示・取得の分岐に使っておらず、入力値も無視されていた。
+// StatusBoard ウィジェット向けに、読み取り専用の要約アクション
+// statusboard_summary を持つ。認証は専用トークン (スクリプト
+// プロパティ STATUSBOARD_TOKEN) のみで、オーナーセッションや
+// 共有リンクは流用しない。返すのは未読数と確認時点だけ。
 // 認証は tweet-gas と同型: Google IDトークンをサーバー側で検証し、
 // オーナー本人 (ALLOWED_EMAIL) にだけ30日セッションを発行する。
 // セッションは owner_sessions タブにトークンの SHA-256 ハッシュだけを保存し、
@@ -121,6 +125,9 @@ const READ_SYNC_MAX_PULL = 5000; // 全件取り直しの往復を減らす (応
 const READ_SYNC_ID_MAX_CHARS = 128;
 const READ_SYNC_FUTURE_CLAMP_MS = 24 * 60 * 60 * 1000;
 const READ_STATES_RETENTION_DAYS = 180;
+// StatusBoard 要約 (statusboard_summary): 専用トークンのスクリプト
+// プロパティ名。未設定・空なら常に認証失敗 (fail closed)。
+const STATUSBOARD_TOKEN_PROP = 'STATUSBOARD_TOKEN';
 
 // --- Sheets helpers (xuexi-gas と同型) ---
 
@@ -3195,6 +3202,61 @@ function pruneOldReadStates(nowIso) {
 }
 
 
+// --- StatusBoard 要約 (statusboard_summary) ---
+// StatusBoard ウィジェット向けの読み取り専用要約。認証は専用
+// トークン (STATUSBOARD_TOKEN) だけで、オーナーセッションや
+// 共有リンクのフルアクセスは流用しない。返すのは未読数と
+// 確認時点のみで、記事タイトル等は含めない。シートは読む
+// だけで、read_states タブの遅延作成もしない。
+
+// 専用トークンの照合。プロパティ未設定・空・不一致はすべて
+// false (fail closed)。比較はハッシュ同士で行う。
+function validateStatusboardToken(token) {
+  if (!token) return false;
+  let expected = '';
+  try {
+    expected = String(scriptProperty(STATUSBOARD_TOKEN_PROP) || '').trim();
+  } catch (e) {
+    return false;
+  }
+  if (!expected) return false;
+  return hashesEqual(sha256Hex(String(token).trim()), sha256Hex(expected));
+}
+
+// 未読数: articles のうち read_states で既読 (is_read) になって
+// いないものの件数。read_states に無い記事は未読として数える。
+// 既読同期の仕組み自体には触らず、保存済みの状態を読むだけ。
+function countStatusboardUnread(articleRows, readStateRows) {
+  const readIds = {};
+  (readStateRows || []).forEach((r) => {
+    if (r && r.article_id && isTruthy(r.is_read)) readIds[String(r.article_id)] = true;
+  });
+  let unread = 0;
+  (articleRows || []).forEach((a) => {
+    if (!a || !a.id) return;
+    if (!readIds[String(a.id)]) unread++;
+  });
+  return unread;
+}
+
+// 確認時点を ISO 8601 (+09:00) で表す純関数。
+function formatJstIso(ms) {
+  const d = new Date(Number(ms) + 9 * 60 * 60 * 1000);
+  const pad = (n) => ('0' + n).slice(-2);
+  return d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate())
+    + 'T' + pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds())
+    + '+09:00';
+}
+
+function buildStatusboardSummary(nowMs) {
+  const ss = openDataSpreadsheet();
+  const unread = countStatusboardUnread(
+    readSheetAsObjects(ss, 'articles'),
+    readSheetAsObjects(ss, READ_STATES_SHEET_NAME)
+  );
+  return { ok: true, unread, asOf: formatJstIso(nowMs === undefined ? Date.now() : nowMs) };
+}
+
 // --- Web App entry points ---
 
 function jsonOutput(obj) {
@@ -3267,6 +3329,18 @@ function doPost(e) {
       const issued = issueSession('readonly');
       return jsonOutput({ ok: true, sessionToken: issued.sessionToken, expiresAt: issued.expiresAt, role: 'readonly', readonly: true });
     }
+    if (action === 'statusboard_summary') {
+      // StatusBoard 専用トークンのみで認証し、セッションは見ない。
+      // 認証失敗・内部エラーとも { ok: false } だけを返す。
+      try {
+        if (!validateStatusboardToken(body.token || body.statusboardToken)) {
+          return jsonOutput({ ok: false });
+        }
+        return jsonOutput(buildStatusboardSummary());
+      } catch (err) {
+        return jsonOutput({ ok: false });
+      }
+    }
     const sessionToken = body.sessionToken || body.session_token || '';
     const session = validateSession(sessionToken);
     if (!session) return jsonOutput({ ok: false, error: 'unauthorized' });
@@ -3304,4 +3378,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, formatJstIso, buildStatusboardSummary, doGet, doPost };
