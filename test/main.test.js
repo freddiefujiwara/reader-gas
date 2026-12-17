@@ -120,6 +120,10 @@ import {
   handleSyncReadStates,
   planReadStatesPrune,
   pruneOldReadStates,
+  validateStatusboardToken,
+  countStatusboardUnread,
+  formatJstIso,
+  buildStatusboardSummary,
   doGet,
   doPost,
 } from '../src/main.js';
@@ -5886,5 +5890,106 @@ test('maybePruneOldEvents: 既読状態の掃除も同じ7日ゲートに相乗�
     assert.deepEqual(ss.sheets['read_states'].rows.map((r) => r[0]), ['article_id', 'art-1']);
     // ゲートが閉じている間は走らない
     assert.equal(maybePruneOldEvents(t0 + 60 * 60 * 1000), false);
+  } finally { restore(); }
+});
+
+test('validateStatusboardToken: 未設定・空・不一致は false、一致だけ true', () => {
+  const cases = [
+    [{}, 'dummy-token', false],
+    [{ STATUSBOARD_TOKEN: '' }, 'dummy-token', false],
+    [{ STATUSBOARD_TOKEN: '   ' }, 'dummy-token', false],
+    [{ STATUSBOARD_TOKEN: 'dummy-token' }, 'wrong-token', false],
+    [{ STATUSBOARD_TOKEN: 'dummy-token' }, '', false],
+    [{ STATUSBOARD_TOKEN: 'dummy-token' }, null, false],
+    [{ STATUSBOARD_TOKEN: 'dummy-token' }, 'dummy-token', true],
+  ];
+  for (const [props, token, expected] of cases) {
+    const fake = fakePropertiesService(props);
+    const restore = installGasGlobals({ PropertiesService: fake.service, Utilities: fakeUtilities });
+    try {
+      assert.equal(validateStatusboardToken(token), expected, JSON.stringify(props) + ' token=' + token);
+    } finally { restore(); }
+  }
+});
+
+test('countStatusboardUnread: 既読を除いた記事数を数え、未知の既読行や空IDは無視する', () => {
+  const articles = [{ id: 'art-1' }, { id: 'art-2' }, { id: 'art-3' }, { id: 'art-4' }, { id: '' }, {}];
+  const states = [
+    { article_id: 'art-1', is_read: 1 },
+    { article_id: 'art-2', is_read: 0 },
+    { article_id: 'art-3', is_read: '1' },
+    { article_id: 'art-unknown', is_read: true },
+  ];
+  assert.equal(countStatusboardUnread(articles, states), 2);
+  assert.equal(countStatusboardUnread(articles, []), 4);
+  assert.equal(countStatusboardUnread([], states), 0);
+  assert.equal(countStatusboardUnread(null, null), 0);
+});
+
+test('formatJstIso: +09:00 の ISO 8601 で返す', () => {
+  assert.equal(formatJstIso(Date.parse('2026-01-02T03:04:05.000Z')), '2026-01-02T12:04:05+09:00');
+  assert.equal(formatJstIso(Date.parse('2026-01-02T15:00:00.000Z')), '2026-01-03T00:00:00+09:00');
+});
+
+test('doPost: statusboard_summary は専用トークンだけで未読数と確認時点を返し、シートを変えない', () => {
+  const ss = new FakeSpreadsheet({
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+      ['art-2', 'feed-1', 'ダミー記事2', 'https://example.com/2', '', '', '', ''],
+      ['art-3', 'feed-1', 'ダミー記事3', 'https://example.com/3', '', '', '', ''],
+    ],
+    read_states: [READ_STATES_HEADERS_ROW,
+      ['art-1', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'],
+      ['art-2', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z'],
+    ],
+  });
+  const restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    const before = JSON.stringify(Object.values(ss.sheets).map((s) => s.rows));
+    const out = post({ action: 'statusboard_summary', token: 'dummy-token' });
+    assert.equal(out.ok, true);
+    assert.equal(out.unread, 2);
+    assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'unread']);
+    // 認証失敗は { ok: false } のみ。セッションだけでは通らない
+    assert.deepEqual(post({ action: 'statusboard_summary', token: 'wrong-token' }), { ok: false });
+    assert.deepEqual(post({ action: 'statusboard_summary' }), { ok: false });
+    const owner = issueSession('owner');
+    assert.deepEqual(post({ action: 'statusboard_summary', sessionToken: owner.sessionToken }), { ok: false });
+    assert.deepEqual(post({ action: 'statusboard_summary', token: owner.sessionToken }), { ok: false });
+    // 読み取り専用: 既存シートは変わらない (owner_sessions の作成は issueSession 分)
+    const after = JSON.stringify([ss.sheets['articles'].rows, ss.sheets['read_states'].rows]);
+    assert.equal(after, JSON.stringify(JSON.parse(before)));
+  } finally { restore(); }
+});
+
+test('doPost: statusboard_summary は STATUSBOARD_TOKEN 未設定なら fail closed で、read_states を作らない', () => {
+  const ss = new FakeSpreadsheet({
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+    ],
+  });
+  const restore = installSpreadsheet(ss);
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  try {
+    assert.deepEqual(post({ action: 'statusboard_summary', token: 'dummy-token' }), { ok: false });
+    assert.equal(ss.sheets['read_states'], undefined);
+  } finally { restore(); }
+});
+
+test('buildStatusboardSummary: read_states が無ければ全記事が未読になる', () => {
+  const ss = new FakeSpreadsheet({
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+      ['art-2', 'feed-1', 'ダミー記事2', 'https://example.com/2', '', '', '', ''],
+    ],
+  });
+  const restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
+  try {
+    assert.deepEqual(buildStatusboardSummary(Date.parse('2026-01-02T03:04:05.000Z')), {
+      ok: true, unread: 2, asOf: '2026-01-02T12:04:05+09:00',
+    });
+    assert.equal(ss.sheets['read_states'], undefined);
   } finally { restore(); }
 });

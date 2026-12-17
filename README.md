@@ -104,6 +104,7 @@ The app removes articles 60 days after it first gets them, or once they fall out
 | `issueShareLink` | `sessionToken` (owner) | Creates a temporary link and returns `{ok:true, token, expiresAt}`. The link lasts 30 days and replaces any old link. The server saves only the hash and returns the plain token only in this response. |
 | `getShareLinkStatus` | `sessionToken` (owner) | Returns `{ok:true, active, expiresAt}`. If the link is missing or expired, it returns `active:false` and `expiresAt:null`. |
 | `revokeShareLink` | `sessionToken` (owner) | Deletes the saved share link right away and returns `{ok:true}`. |
+| `statusboard_summary` | `token` | Read-only summary for the StatusBoard widget. Checks the dedicated `STATUSBOARD_TOKEN` script property (owner sessions and share links do not work here) and returns `{ok:true, unread, asOf}`, where `unread` counts `articles` rows that are not marked read in `read_states` and `asOf` is the check time in ISO 8601 (`+09:00`). Any failure, including an unset token, returns only `{ok:false}`. It reads the sheets only and creates nothing. |
 
 The old private flag (`isPrivate`, or the `is_private` column in feeds) was not used by the frontend, and the server ignored input values. The app no longer calculates, saves, or returns it. The feeds sheet had nine columns after this change: id, title, url, category, etag, last_modified, last_fetched_at, last_status, last_error. The app now adds `sort_order` at the end when needed, so there are ten columns. Only `asc` feeds show oldest first. The API returns this setting as `sortDirection` (`asc` / `desc`).
 
@@ -132,6 +133,7 @@ Failed sign-in returns `{ok:false, error:"unauthorized"}`. A read-only session t
 | `GOOGLE_CLIENT_ID` | Optional | If set, the app requires this `aud` in ID tokens, like tweet-gas. |
 | `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | Set when a link is created | The SHA-256 hash and expiry time of the temporary access link. `exchange_share` reads them, `issueShareLink` writes them, and `revokeShareLink` deletes them. Do not set them by hand. |
 | `WEEKLY_ROLLUP_LAST_RUN_AT` | Set by the app | The last weekly stats run time, in milliseconds. The weekly check in `fetchFeeds` reads and writes it. Do not set it by hand. |
+| `STATUSBOARD_TOKEN` | StatusBoard | The dedicated token for `statusboard_summary`. Set the same value in the StatusBoard side. If missing or empty, the action always returns `{ok:false}`. |
 
 If the settings page does not save a property, run `PropertiesService.getScriptProperties().setProperty(...)` once from a temporary file. Open the settings page in a new tab and check that the property is still there.
 
