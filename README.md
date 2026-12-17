@@ -110,7 +110,7 @@ The old private flag (`isPrivate`, or the `is_private` column in feeds) was not 
 
 ### GET requests
 
-`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`). A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`.
+`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`). A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`. The `statusboard_summary` action also works over GET (`?action=statusboard_summary&token=...`), returning the same summary as the POST form, because the StatusBoard aggregator calls every source with GET. Any failure there returns only `{ok:false}`.
 
 The app keeps the finished `?rss=` response in CacheService for 20 minutes per feed. On a cache hit, it does not read the sheet. The app clears the affected feed's cache as soon as you add or remove a star (`set_star`), save a feed, or delete one.
 

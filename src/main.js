@@ -27,9 +27,10 @@ import {
 // 末尾に遅延追加し、現在は全10列。
 // フロントは表示・取得の分岐に使っておらず、入力値も無視されていた。
 // StatusBoard ウィジェット向けに、読み取り専用の要約アクション
-// statusboard_summary を持つ。認証は専用トークン (スクリプト
-// プロパティ STATUSBOARD_TOKEN) のみで、オーナーセッションや
-// 共有リンクは流用しない。返すのは未読数と確認時点だけ。
+// statusboard_summary を持つ (doPost 本文と doGet クエリの両対応)。
+// 認証は専用トークン (スクリプトプロパティ STATUSBOARD_TOKEN) のみで、
+// オーナーセッションや共有リンクは流用しない。
+// 返すのは未読数と確認時点だけ。
 // 認証は tweet-gas と同型: Google IDトークンをサーバー側で検証し、
 // オーナー本人 (ALLOWED_EMAIL) にだけ30日セッションを発行する。
 // セッションは owner_sessions タブにトークンの SHA-256 ハッシュだけを保存し、
@@ -3257,6 +3258,19 @@ function buildStatusboardSummary(nowMs) {
   return { ok: true, unread, asOf: formatJstIso(nowMs === undefined ? Date.now() : nowMs) };
 }
 
+// statusboard_summary の応答本体。doPost (body.action / body.token) と
+// doGet (?action=statusboard_summary&token=...) の両方から使う。
+// StatusBoard 専用トークンのみで認証し、セッションは見ない。
+// 認証失敗・内部エラーとも { ok: false } だけを返す。
+function statusboardSummaryResponse(token) {
+  try {
+    if (!validateStatusboardToken(token)) return { ok: false };
+    return buildStatusboardSummary();
+  } catch (err) {
+    return { ok: false };
+  }
+}
+
 // --- Web App entry points ---
 
 function jsonOutput(obj) {
@@ -3306,6 +3320,13 @@ function doGet(e) {
     }
     return ContentService.createTextOutput(xml);
   }
+  // StatusBoard 集約側は全ソースへ GET で呼ぶため、doPost と同じ
+  // 要約を ?action=statusboard_summary&token=... でも返す。
+  // ?rss= の既存挙動を優先し、ここは rss 無指定のときだけ届く。
+  const action = e && e.parameter ? String(e.parameter.action || '') : '';
+  if (action === 'statusboard_summary') {
+    return jsonOutput(statusboardSummaryResponse(e.parameter.token || e.parameter.statusboardToken));
+  }
   return jsonOutput({ ok: true, service: 'reader-gas' });
 }
 
@@ -3330,16 +3351,7 @@ function doPost(e) {
       return jsonOutput({ ok: true, sessionToken: issued.sessionToken, expiresAt: issued.expiresAt, role: 'readonly', readonly: true });
     }
     if (action === 'statusboard_summary') {
-      // StatusBoard 専用トークンのみで認証し、セッションは見ない。
-      // 認証失敗・内部エラーとも { ok: false } だけを返す。
-      try {
-        if (!validateStatusboardToken(body.token || body.statusboardToken)) {
-          return jsonOutput({ ok: false });
-        }
-        return jsonOutput(buildStatusboardSummary());
-      } catch (err) {
-        return jsonOutput({ ok: false });
-      }
+      return jsonOutput(statusboardSummaryResponse(body.token || body.statusboardToken));
     }
     const sessionToken = body.sessionToken || body.session_token || '';
     const session = validateSession(sessionToken);
@@ -3378,4 +3390,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, formatJstIso, buildStatusboardSummary, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, formatJstIso, buildStatusboardSummary, statusboardSummaryResponse, doGet, doPost };
