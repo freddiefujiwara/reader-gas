@@ -6075,10 +6075,17 @@ function rssXml(items) {
 }
 
 test('statusboardSnsFeedKeys: 未設定なら既定の5件、設定があれば改行・カンマ区切りで正規化して使う', () => {
-  assert.deepEqual(statusboardSnsFeedKeys(null), ['x freddie通知', 'x anemone通知', 'instagramコメント', 'instagram dm', 'threads返信']);
+  assert.deepEqual(statusboardSnsFeedKeys(null), ['xfreddie通知', 'xanemone通知', 'instagramコメント', 'instagramdm', 'threads返信']);
   assert.deepEqual(statusboardSnsFeedKeys('   '), statusboardSnsFeedKeys(''));
-  assert.deepEqual(statusboardSnsFeedKeys('Ｘ　Freddie通知\n, abc123 ,'), ['x freddie通知', 'abc123']);
+  assert.deepEqual(statusboardSnsFeedKeys('Ｘ　Freddie通知\n, abc123 ,'), ['xfreddie通知', 'abc123']);
   assert.equal(normalizeStatusboardFeedKey({}), '');
+});
+
+test('selectStatusboardSnsFeeds: 本番シートのように空白入りのタイトル (X freddie 通知 など) でも既定の5件を選ぶ', () => {
+  const feeds = ['X freddie 通知', 'X anemone 通知', 'Instagram コメント', 'Instagram DM', 'Threads 返信', 'X freddie', '予定']
+    .map((title, i) => ({ id: 'f' + i, title, url: 'https://example.com/' + i + '.xml' }));
+  assert.deepEqual(selectStatusboardSnsFeeds(feeds, statusboardSnsFeedKeys('')).map((f) => f.title),
+    ['X freddie 通知', 'X anemone 通知', 'Instagram コメント', 'Instagram DM', 'Threads 返信']);
 });
 
 test('selectStatusboardSnsFeeds: タイトルの揺れを吸収し、ID・URL・URLハッシュでも選べる。URL無しは除く', () => {

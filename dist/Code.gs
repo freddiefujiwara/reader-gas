@@ -3513,7 +3513,9 @@ function formatJstIso(ms) {
 function normalizeStatusboardFeedKey(value) {
   const text = asText(value);
   const folded = typeof text.normalize === 'function' ? text.normalize('NFKC') : text;
-  return folded.replace(/\s+/g, ' ').trim().toLowerCase();
+  // 空白の有無だけ違うタイトル (「X freddie 通知」と「X freddie通知」) を
+  // 同じフィードとして扱うため、空白はすべて取り除く。
+  return folded.replace(/\s+/g, '').toLowerCase();
 }
 
 // スクリプトプロパティの値 (改行かカンマ区切り) を照合キーの配列に
