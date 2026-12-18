@@ -30,7 +30,8 @@ import {
 // statusboard_summary を持つ (doPost 本文と doGet クエリの両対応)。
 // 認証は専用トークン (スクリプトプロパティ STATUSBOARD_TOKEN) のみで、
 // オーナーセッションや共有リンクは流用しない。
-// 返すのは未読数と確認時点だけ。
+// 返すのは未読数 (unread: articles 全体、snsUnread: 個人タブの
+// 通知系5フィード) と確認時点だけ。
 // 認証は tweet-gas と同型: Google IDトークンをサーバー側で検証し、
 // オーナー本人 (ALLOWED_EMAIL) にだけ30日セッションを発行する。
 // セッションは owner_sessions タブにトークンの SHA-256 ハッシュだけを保存し、
@@ -129,6 +130,16 @@ const READ_STATES_RETENTION_DAYS = 180;
 // StatusBoard 要約 (statusboard_summary): 専用トークンのスクリプト
 // プロパティ名。未設定・空なら常に認証失敗 (fail closed)。
 const STATUSBOARD_TOKEN_PROP = 'STATUSBOARD_TOKEN';
+// StatusBoard の SNS 未読 (snsUnread) の対象フィード。/reader の
+// 「個人」タブにある通知系5フィードを、フィードのタイトルで選ぶ
+// (大文字小文字・全角半角・空白の違いは無視する)。スクリプト
+// プロパティ STATUSBOARD_SNS_FEEDS に改行かカンマ区切りで
+// タイトル・フィードID・URL を書けば、既定の5件の代わりにそれを使う。
+const STATUSBOARD_SNS_FEEDS_PROP = 'STATUSBOARD_SNS_FEEDS';
+const STATUSBOARD_SNS_DEFAULT_FEEDS = ['X freddie通知', 'X anemone通知', 'Instagramコメント', 'Instagram DM', 'Threads返信'];
+// 過去分ガードの判定に使う保持期間 (日)。クライアント (localDb の
+// RETENTION_DAYS) と同じ値。
+const STATUSBOARD_SNS_RETENTION_DAYS = 60;
 
 // --- Sheets helpers (xuexi-gas と同型) ---
 
@@ -3249,13 +3260,279 @@ function formatJstIso(ms) {
     + '+09:00';
 }
 
-function buildStatusboardSummary(nowMs) {
+// --- SNS 未読 (snsUnread) ---
+// 個人タブの通知系フィード (X 通知・Instagram コメント/DM・Threads
+// 返信) は v2 からクライアント取得で、articles タブには入らない。
+// そこで要約のたびにサーバーがそのフィードを取得し、クライアントと
+// 同じ規則で記事IDを作って read_states と照合する:
+// - フィードID = feedIdFromUrl(保存 URL)、記事ID = articleId(フィードID, guid || link)
+// - リンクの無いエントリは数えず、同じ記事IDは1件にまとめる
+// - 公開から保持期間 (60日) を過ぎた過去分は、過去分ガード (past_guard)
+//   が 'skip' (未指定を含む) なら数えず、'read' なら read_states で
+//   未読と記録されたものだけ数え、'off' なら通常どおり数える
+// - それ以外は read_states で既読 (is_read) でなければ未読
+// 端末にだけ残っていてフィードから消えた記事は数えられないため、
+// 端末の表示とは少しずれうる。
+
+// タイトル照合用の正規化 (全角半角・大文字小文字・空白の揺れを吸収)。
+function normalizeStatusboardFeedKey(value) {
+  const text = asText(value);
+  const folded = typeof text.normalize === 'function' ? text.normalize('NFKC') : text;
+  return folded.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// スクリプトプロパティの値 (改行かカンマ区切り) を照合キーの配列に
+// する。空・未設定なら既定の5件。
+function statusboardSnsFeedKeys(propValue) {
+  const parts = asText(propValue).split(/[\n,]/).map(normalizeStatusboardFeedKey).filter(Boolean);
+  return parts.length ? parts : STATUSBOARD_SNS_DEFAULT_FEEDS.map(normalizeStatusboardFeedKey);
+}
+
+// feeds タブの行から対象フィードを選ぶ (純関数)。タイトル・行ID・
+// URL・URL ハッシュのどれかが照合キーと一致した行で、URL のあるもの。
+function selectStatusboardSnsFeeds(feeds, keys) {
+  const wanted = {};
+  (keys || []).forEach((k) => { if (k) wanted[k] = true; });
+  return (feeds || []).filter((f) => {
+    if (!f || !f.url) return false;
+    const url = asText(f.url);
+    return !!(wanted[normalizeStatusboardFeedKey(f.title)]
+      || wanted[normalizeStatusboardFeedKey(f.id)]
+      || wanted[normalizeStatusboardFeedKey(url)]
+      || wanted[feedIdFromUrl(url)]);
+  });
+}
+
+// 最小 XML パーサ。クライアント (reader の feedParse.js) の parseXml を
+// 同期版で移植したもので、木の形 (ローカル名・小文字の name、attrs、
+// children、text) も同じにする。記事IDの元になる guid / link の取り
+// 出し方をクライアントと揃えるため、XmlService は使わない。
+function xmlLocalName(tag) {
+  const raw = String(tag || '').trim();
+  const idx = raw.indexOf(':');
+  return (idx >= 0 ? raw.slice(idx + 1) : raw).toLowerCase();
+}
+
+function parseXmlAttrs(attrText) {
+  const attrs = {};
+  const re = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m;
+  while ((m = re.exec(attrText)) !== null) {
+    attrs[xmlLocalName(m[1])] = decodeXmlEntities(m[2] !== undefined ? m[2] : m[3]);
+    attrs[m[1]] = attrs[xmlLocalName(m[1])];
+  }
+  return attrs;
+}
+
+function parseFeedXmlTree(xmlText) {
+  const src = asText(xmlText);
+  const root = { name: '#root', attrs: {}, children: [], text: '' };
+  const stack = [root];
+  let i = 0;
+  const pushText = (raw, isCdata) => {
+    if (!raw) return;
+    stack[stack.length - 1].text += isCdata ? raw : decodeXmlEntities(raw);
+  };
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) { pushText(src.slice(i), false); break; }
+    if (lt > i) pushText(src.slice(i, lt), false);
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      pushText(end < 0 ? src.slice(lt + 9) : src.slice(lt + 9, end), true);
+      i = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    if (src.startsWith('<?', lt)) {
+      const end = src.indexOf('?>', lt + 2);
+      i = end < 0 ? src.length : end + 2;
+      continue;
+    }
+    if (src.startsWith('<!', lt)) {
+      const end = src.indexOf('>', lt + 2);
+      i = end < 0 ? src.length : end + 1;
+      continue;
+    }
+    const gt = src.indexOf('>', lt + 1);
+    if (gt < 0) break;
+    const inside = src.slice(lt + 1, gt);
+    if (inside.startsWith('/')) {
+      const name = xmlLocalName(inside.slice(1));
+      for (let s = stack.length - 1; s > 0; s--) {
+        if (stack[s].name === name) { stack.length = s; break; }
+      }
+      i = gt + 1;
+      continue;
+    }
+    const selfClosing = inside.endsWith('/');
+    const bodyText = selfClosing ? inside.slice(0, -1) : inside;
+    const spaceIdx = bodyText.search(/[\s]/);
+    const tagName = spaceIdx < 0 ? bodyText : bodyText.slice(0, spaceIdx);
+    const attrText = spaceIdx < 0 ? '' : bodyText.slice(spaceIdx + 1);
+    const node = { name: xmlLocalName(tagName), attrs: parseXmlAttrs(attrText), children: [], text: '' };
+    stack[stack.length - 1].children.push(node);
+    if (!selfClosing) stack.push(node);
+    i = gt + 1;
+  }
+  return root;
+}
+
+function xmlChildNodes(node, name) {
+  if (!node) return [];
+  return node.children.filter((c) => c.name === name);
+}
+
+function xmlNodeText(node) {
+  if (!node) return '';
+  let out = node.text || '';
+  node.children.forEach((c) => { out += xmlNodeText(c); });
+  return out.trim();
+}
+
+function xmlChildText(node, name) {
+  const found = xmlChildNodes(node, name);
+  return xmlNodeText(found.length ? found[0] : null);
+}
+
+function xmlFindAll(node, name, out) {
+  const acc = out || [];
+  if (!node) return acc;
+  node.children.forEach((c) => {
+    if (c.name === name) acc.push(c);
+    xmlFindAll(c, name, acc);
+  });
+  return acc;
+}
+
+// フィード XML (RSS 2.0 / RSS 1.0 / Atom) から、記事IDと過去分判定に
+// 要る { guid, link, publishedAt } だけを取り出す (純関数)。規則は
+// クライアントの extractItemsGen と同じ。
+function parseStatusboardFeedEntries(xmlText) {
+  const root = parseFeedXmlTree(xmlText);
+  const items = [];
+  const push = (guid, link, publishedAt) => {
+    const key = guid || link;
+    if (!key || !link) return;
+    items.push({ guid: String(key), link: String(link).trim(), publishedAt: toIsoDate(publishedAt) });
+  };
+  xmlFindAll(root, 'channel').forEach((channel) => {
+    xmlChildNodes(channel, 'item').forEach((item) => {
+      push(
+        xmlChildText(item, 'guid') || xmlChildText(item, 'link'),
+        xmlChildText(item, 'link'),
+        xmlChildText(item, 'pubdate') || xmlChildText(item, 'date')
+      );
+    });
+  });
+  const docEl = root.children.length ? root.children[0] : null;
+  if (docEl) {
+    xmlChildNodes(docEl, 'item').forEach((item) => {
+      push(item.attrs.about || xmlChildText(item, 'link'), xmlChildText(item, 'link'), xmlChildText(item, 'date'));
+    });
+  }
+  xmlFindAll(root, 'entry').forEach((entry) => {
+    const links = xmlChildNodes(entry, 'link');
+    let href = '';
+    links.forEach((l) => {
+      if (!href && (!l.attrs.rel || l.attrs.rel === 'alternate')) href = l.attrs.href || '';
+    });
+    if (!href && links.length) href = links[0].attrs.href || '';
+    push(
+      xmlChildText(entry, 'id') || href,
+      href,
+      xmlChildText(entry, 'published') || xmlChildText(entry, 'updated')
+    );
+  });
+  return items;
+}
+
+// 1フィード分のエントリの未読数 (純関数)。readMap は
+// 記事ID -> is_read (真偽) で、read_states に行が無い記事は undefined。
+function countStatusboardFeedUnread(feed, entries, readMap, nowMs) {
+  const feedId = feedIdFromUrl(asText(feed && feed.url));
+  const guard = pastGuardOf(feed) || 'skip';
+  const retentionMs = STATUSBOARD_SNS_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const seen = {};
+  let unread = 0;
+  (entries || []).forEach((entry) => {
+    if (!entry || !entry.link) return;
+    const id = articleId(feedId, entry.guid || entry.link);
+    if (seen[id]) return;
+    seen[id] = true;
+    const published = Date.parse(entry.publishedAt || '');
+    const backCatalog = Number.isFinite(published) && nowMs - published > retentionMs;
+    const state = readMap[id];
+    if (backCatalog && guard === 'skip') return;
+    if (backCatalog && guard === 'read') {
+      if (state === false) unread++;
+      return;
+    }
+    if (state !== true) unread++;
+  });
+  return unread;
+}
+
+// read_states の行を 記事ID -> is_read の対応にする (純関数)。
+function statusboardReadMap(readStateRows) {
+  const map = {};
+  (readStateRows || []).forEach((r) => {
+    if (r && r.article_id) map[String(r.article_id)] = isTruthy(r.is_read);
+  });
+  return map;
+}
+
+// SNS 未読の合計。対象フィードが1件も無いか、1件も取得できなければ
+// null (= 分からない)。取得に失敗したフィードは数えない。
+// fetchAll は差し込み口 (省略時は UrlFetchApp.fetchAll)。
+function computeStatusboardSnsUnread(feeds, readStateRows, keys, nowMs, fetchAll) {
+  const targets = selectStatusboardSnsFeeds(feeds, keys);
+  if (!targets.length) return null;
+  const doFetchAll = fetchAll || ((reqs) => UrlFetchApp.fetchAll(reqs));
+  let responses = [];
+  try {
+    responses = doFetchAll(targets.map((f) => ({ url: asText(f.url), muteHttpExceptions: true, followRedirects: true }))) || [];
+  } catch (e) {
+    return null;
+  }
+  const readMap = statusboardReadMap(readStateRows);
+  let loaded = 0;
+  let total = 0;
+  targets.forEach((feed, idx) => {
+    const res = responses[idx];
+    try {
+      if (!res || res.getResponseCode() !== 200) return;
+      total += countStatusboardFeedUnread(feed, parseStatusboardFeedEntries(res.getContentText()), readMap, nowMs);
+      loaded++;
+    } catch (e) {
+      // このフィードだけ数えない
+    }
+  });
+  return loaded ? total : null;
+}
+
+function buildStatusboardSummary(nowMs, fetchAll) {
+  const now = nowMs === undefined ? Date.now() : nowMs;
   const ss = openDataSpreadsheet();
-  const unread = countStatusboardUnread(
-    readSheetAsObjects(ss, 'articles'),
-    readSheetAsObjects(ss, READ_STATES_SHEET_NAME)
-  );
-  return { ok: true, unread, asOf: formatJstIso(nowMs === undefined ? Date.now() : nowMs) };
+  const readStateRows = readSheetAsObjects(ss, READ_STATES_SHEET_NAME);
+  const unread = countStatusboardUnread(readSheetAsObjects(ss, 'articles'), readStateRows);
+  let snsUnread = null;
+  try {
+    snsUnread = computeStatusboardSnsUnread(
+      readSheetAsObjects(ss, 'feeds'),
+      readStateRows,
+      statusboardSnsFeedKeys(scriptProperty(STATUSBOARD_SNS_FEEDS_PROP)),
+      now,
+      fetchAll
+    );
+  } catch (e) {
+    snsUnread = null;
+  }
+  return { ok: true, unread, snsUnread, asOf: formatJstIso(now) };
 }
 
 // statusboard_summary の応答本体。doPost (body.action / body.token) と
@@ -3390,4 +3667,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, formatJstIso, buildStatusboardSummary, statusboardSummaryResponse, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, normalizeStatusboardFeedKey, statusboardSnsFeedKeys, selectStatusboardSnsFeeds, parseStatusboardFeedEntries, countStatusboardFeedUnread, computeStatusboardSnsUnread, formatJstIso, buildStatusboardSummary, statusboardSummaryResponse, doGet, doPost };

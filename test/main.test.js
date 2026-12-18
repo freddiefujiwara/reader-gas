@@ -122,6 +122,12 @@ import {
   pruneOldReadStates,
   validateStatusboardToken,
   countStatusboardUnread,
+  normalizeStatusboardFeedKey,
+  statusboardSnsFeedKeys,
+  selectStatusboardSnsFeeds,
+  parseStatusboardFeedEntries,
+  countStatusboardFeedUnread,
+  computeStatusboardSnsUnread,
   formatJstIso,
   buildStatusboardSummary,
   doGet,
@@ -5951,7 +5957,9 @@ test('doPost: statusboard_summary は専用トークンだけで未読数と確�
     assert.equal(out.ok, true);
     assert.equal(out.unread, 2);
     assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
-    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'unread']);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'unread']);
+    // feeds タブが無い (対象フィードなし) ので SNS 未読は分からない
+    assert.equal(out.snsUnread, null);
     // 認証失敗は { ok: false } のみ。セッションだけでは通らない
     assert.deepEqual(post({ action: 'statusboard_summary', token: 'wrong-token' }), { ok: false });
     assert.deepEqual(post({ action: 'statusboard_summary' }), { ok: false });
@@ -5988,7 +5996,7 @@ test('buildStatusboardSummary: read_states が無ければ全記事が未読に�
   const restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
   try {
     assert.deepEqual(buildStatusboardSummary(Date.parse('2026-01-02T03:04:05.000Z')), {
-      ok: true, unread: 2, asOf: '2026-01-02T12:04:05+09:00',
+      ok: true, unread: 2, snsUnread: null, asOf: '2026-01-02T12:04:05+09:00',
     });
     assert.equal(ss.sheets['read_states'], undefined);
   } finally { restore(); }
@@ -6014,7 +6022,9 @@ test('doGet: ?action=statusboard_summary&token= は doPost と同じ要約を返
     assert.equal(out.ok, true);
     assert.equal(out.unread, 2);
     assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
-    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'unread']);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'unread']);
+    // feeds タブが無い (対象フィードなし) ので SNS 未読は分からない
+    assert.equal(out.snsUnread, null);
     // 認証失敗は { ok: false } のみ。セッションだけでは通らない
     assert.deepEqual(get({ action: 'statusboard_summary', token: 'wrong-token' }), { ok: false });
     assert.deepEqual(get({ action: 'statusboard_summary' }), { ok: false });
@@ -6044,4 +6054,186 @@ test('doGet: statusboard_summary は STATUSBOARD_TOKEN 未設定なら fail clos
     );
     assert.equal(ss.sheets['read_states'], undefined);
   } finally { restore(); }
+});
+
+// --- StatusBoard の SNS 未読 (snsUnread) ---
+
+const SNS_NOW = Date.parse('2026-12-18T00:00:00.000Z');
+
+function fakeHttpResponse(code, body) {
+  return { getResponseCode: () => code, getContentText: () => body };
+}
+
+function rssXml(items) {
+  return '<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>'
+    + items.map((it) => '<item>'
+      + (it.guid !== undefined ? '<guid>' + it.guid + '</guid>' : '')
+      + (it.link !== undefined ? '<link>' + it.link + '</link>' : '')
+      + (it.pubDate ? '<pubDate>' + it.pubDate + '</pubDate>' : '')
+      + '<title>x</title></item>').join('')
+    + '</channel></rss>';
+}
+
+test('statusboardSnsFeedKeys: 未設定なら既定の5件、設定があれば改行・カンマ区切りで正規化して使う', () => {
+  assert.deepEqual(statusboardSnsFeedKeys(null), ['x freddie通知', 'x anemone通知', 'instagramコメント', 'instagram dm', 'threads返信']);
+  assert.deepEqual(statusboardSnsFeedKeys('   '), statusboardSnsFeedKeys(''));
+  assert.deepEqual(statusboardSnsFeedKeys('Ｘ　Freddie通知\n, abc123 ,'), ['x freddie通知', 'abc123']);
+  assert.equal(normalizeStatusboardFeedKey({}), '');
+});
+
+test('selectStatusboardSnsFeeds: タイトルの揺れを吸収し、ID・URL・URLハッシュでも選べる。URL無しは除く', () => {
+  const feeds = [
+    { id: 'a', title: 'X Freddie通知', url: 'https://example.com/a.xml' },
+    { id: 'b', title: 'X freddie', url: 'https://example.com/b.xml' },
+    { id: 'c', title: 'Instagram  DM', url: 'https://example.com/c.xml' },
+    { id: 'd', title: 'Threads返信', url: '' },
+    { id: 'e', title: '別名', url: 'https://example.com/e.xml' },
+    null,
+  ];
+  const picked = selectStatusboardSnsFeeds(feeds, statusboardSnsFeedKeys(''));
+  assert.deepEqual(picked.map((f) => f.id), ['a', 'c']);
+  assert.deepEqual(selectStatusboardSnsFeeds(feeds, statusboardSnsFeedKeys('e')).map((f) => f.id), ['e']);
+  assert.deepEqual(selectStatusboardSnsFeeds(feeds, statusboardSnsFeedKeys('https://example.com/b.xml')).map((f) => f.id), ['b']);
+  assert.deepEqual(selectStatusboardSnsFeeds(feeds, [feedIdFromUrl('https://example.com/e.xml')]).map((f) => f.id), ['e']);
+  assert.deepEqual(selectStatusboardSnsFeeds(null, ['a']), []);
+});
+
+test('parseStatusboardFeedEntries: RSS 2.0 / RDF / Atom から guid・link・公開日時をクライアントと同じ規則で取り出す', () => {
+  const rss = '<rss><channel><item><guid isPermaLink="false"> g1 </guid><link>https://example.com/1?a=1&amp;b=2</link><pubDate>Thu, 17 Dec 2026 10:00:00 +0900</pubDate></item>'
+    + '<item><link><![CDATA[https://example.com/2]]></link></item>'
+    + '<item><guid>no-link</guid></item></channel></rss>';
+  assert.deepEqual(parseStatusboardFeedEntries(rss), [
+    { guid: 'g1', link: 'https://example.com/1?a=1&b=2', publishedAt: '2026-12-17T01:00:00.000Z' },
+    { guid: 'https://example.com/2', link: 'https://example.com/2', publishedAt: '' },
+  ]);
+  const rdf = '<rdf:RDF><channel></channel><item rdf:about="https://example.com/r"><link>https://example.com/r</link><dc:date>2026-12-17T00:00:00Z</dc:date></item></rdf:RDF>';
+  assert.deepEqual(parseStatusboardFeedEntries(rdf), [
+    { guid: 'https://example.com/r', link: 'https://example.com/r', publishedAt: '2026-12-17T00:00:00.000Z' },
+  ]);
+  const atom = '<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>tag:x,1</id><link rel="self" href="https://example.com/self"/><link rel="alternate" href="https://example.com/alt"/><updated>2026-12-17T00:00:00Z</updated></entry>'
+    + '<entry><link rel="related" href="https://example.com/only"/></entry></feed>';
+  assert.deepEqual(parseStatusboardFeedEntries(atom), [
+    { guid: 'tag:x,1', link: 'https://example.com/alt', publishedAt: '2026-12-17T00:00:00.000Z' },
+    { guid: 'https://example.com/only', link: 'https://example.com/only', publishedAt: '' },
+  ]);
+  assert.deepEqual(parseStatusboardFeedEntries(''), []);
+  assert.deepEqual(parseStatusboardFeedEntries(null), []);
+});
+
+test('countStatusboardFeedUnread: 記事IDはURLハッシュ＋guid||link。既読は除き、重複は1件、過去分は past_guard に従う', () => {
+  const url = 'https://example.com/sns.xml';
+  const fid = feedIdFromUrl(url);
+  const recent = 'Wed, 16 Dec 2026 00:00:00 GMT';
+  const old = 'Mon, 01 Sep 2026 00:00:00 GMT';
+  const entries = parseStatusboardFeedEntries(rssXml([
+    { guid: 'r1', link: 'https://example.com/r1', pubDate: recent },
+    { guid: 'r1', link: 'https://example.com/r1', pubDate: recent },
+    { guid: 'r2', link: 'https://example.com/r2', pubDate: recent },
+    { link: 'https://example.com/r3' },
+    { guid: 'o1', link: 'https://example.com/o1', pubDate: old },
+    { guid: 'o2', link: 'https://example.com/o2', pubDate: old },
+  ]));
+  const readMap = {
+    [articleId(fid, 'r2')]: true,
+    [articleId(fid, 'o2')]: false,
+  };
+  // 既定 (skip): r1 と r3 だけ (過去分は数えない)
+  assert.equal(countStatusboardFeedUnread({ url }, entries, readMap, SNS_NOW), 2);
+  // read: 過去分は read_states で未読と記録された o2 だけ足す
+  assert.equal(countStatusboardFeedUnread({ url, past_guard: 'read' }, entries, readMap, SNS_NOW), 3);
+  // off: 過去分も通常どおり (o1, o2)
+  assert.equal(countStatusboardFeedUnread({ url, past_guard: 'off' }, entries, readMap, SNS_NOW), 4);
+  // シートのIDではなく URL ハッシュで記事IDを作る
+  assert.equal(countStatusboardFeedUnread({ id: 'legacy-slug', url }, entries, readMap, SNS_NOW), 2);
+  assert.equal(countStatusboardFeedUnread({ url }, null, readMap, SNS_NOW), 0);
+});
+
+test('computeStatusboardSnsUnread: 対象フィードを取得して合算し、失敗したフィードは除く。全滅や対象なしは null', () => {
+  const feeds = [
+    { id: 'a', title: 'X freddie通知', url: 'https://example.com/a.xml' },
+    { id: 'b', title: 'Instagram DM', url: 'https://example.com/b.xml' },
+    { id: 'c', title: 'Threads返信', url: 'https://example.com/c.xml' },
+    { id: 'd', title: 'note', url: 'https://example.com/d.xml' },
+  ];
+  const bodies = {
+    'https://example.com/a.xml': fakeHttpResponse(200, rssXml([{ guid: 'a1', link: 'https://example.com/a1' }, { guid: 'a2', link: 'https://example.com/a2' }])),
+    'https://example.com/b.xml': fakeHttpResponse(200, rssXml([{ guid: 'b1', link: 'https://example.com/b1' }])),
+    'https://example.com/c.xml': fakeHttpResponse(500, ''),
+  };
+  const requested = [];
+  const fetchAll = (reqs) => {
+    reqs.forEach((r) => { requested.push(r.url); assert.equal(r.muteHttpExceptions, true); });
+    return reqs.map((r) => bodies[r.url]);
+  };
+  const readStates = [
+    { article_id: articleId(feedIdFromUrl('https://example.com/a.xml'), 'a1'), is_read: 1 },
+  ];
+  assert.equal(computeStatusboardSnsUnread(feeds, readStates, statusboardSnsFeedKeys(''), SNS_NOW, fetchAll), 2);
+  assert.deepEqual(requested, ['https://example.com/a.xml', 'https://example.com/b.xml', 'https://example.com/c.xml']);
+  // 全部失敗・例外・対象なしは null
+  assert.equal(computeStatusboardSnsUnread(feeds, [], statusboardSnsFeedKeys(''), SNS_NOW, (reqs) => reqs.map(() => fakeHttpResponse(404, ''))), null);
+  assert.equal(computeStatusboardSnsUnread(feeds, [], statusboardSnsFeedKeys(''), SNS_NOW, () => { throw new Error('down'); }), null);
+  assert.equal(computeStatusboardSnsUnread(feeds, [], ['nothing'], SNS_NOW, () => { throw new Error('must not be called'); }), null);
+});
+
+test('buildStatusboardSummary: feeds タブの対象フィードから snsUnread を数え、プロパティで対象を差し替えられる。シートは変えない', () => {
+  const url = 'https://example.com/ig-comments.xml';
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW,
+      [feedIdFromUrl(url), 'Instagramコメント', url, '個人', '', '', '', '', '', '', '', '', '', '', '', ''],
+      ['other', 'note', 'https://example.com/note.xml', '個人', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ],
+    articles: [ARTICLE_HEADERS_ROW,
+      ['art-1', 'feed-1', 'ダミー記事1', 'https://example.com/1', '', '', '', ''],
+    ],
+    read_states: [READ_STATES_HEADERS_ROW,
+      [articleId(feedIdFromUrl(url), 'c1'), 1, '2026-12-17T00:00:00.000Z', '2026-12-17T00:00:01.000Z'],
+    ],
+  });
+  const xml = rssXml([
+    { guid: 'c1', link: 'https://example.com/c1', pubDate: 'Thu, 17 Dec 2026 00:00:00 GMT' },
+    { guid: 'c2', link: 'https://example.com/c2', pubDate: 'Thu, 17 Dec 2026 00:00:00 GMT' },
+    { guid: 'c3', link: 'https://example.com/c3', pubDate: 'Thu, 17 Dec 2026 00:00:00 GMT' },
+  ]);
+  const fetchAll = (reqs) => reqs.map((r) => (r.url === url ? fakeHttpResponse(200, xml) : fakeHttpResponse(200, rssXml([{ guid: 'n1', link: 'https://example.com/n1' }]))));
+  let restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
+  try {
+    const before = JSON.stringify(Object.values(ss.sheets).map((s) => s.rows));
+    assert.deepEqual(buildStatusboardSummary(SNS_NOW, fetchAll), {
+      ok: true, unread: 1, snsUnread: 2, asOf: '2026-12-18T09:00:00+09:00',
+    });
+    assert.equal(JSON.stringify(Object.values(ss.sheets).map((s) => s.rows)), before);
+  } finally { restore(); }
+  restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token', STATUSBOARD_SNS_FEEDS: 'note' });
+  try {
+    assert.equal(buildStatusboardSummary(SNS_NOW, fetchAll).snsUnread, 1);
+  } finally { restore(); }
+});
+
+test('doGet: statusboard_summary は UrlFetchApp.fetchAll で SNS フィードを取りに行き、失敗しても unread は返す', () => {
+  const url = 'https://example.com/threads.xml';
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW,
+      [feedIdFromUrl(url), 'Threads返信', url, '個人', '', '', '', '', '', '', '', '', '', '', '', ''],
+    ],
+    articles: [ARTICLE_HEADERS_ROW],
+  });
+  const restoreSs = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
+  const get = () => JSON.parse(doGet({ parameter: { action: 'statusboard_summary', token: 'dummy-token' } }).getContent());
+  let restoreFetch = installGasGlobals({
+    UrlFetchApp: { fetchAll: (reqs) => reqs.map(() => fakeHttpResponse(200, rssXml([{ guid: 't1', link: 'https://example.com/t1' }]))) },
+  });
+  try {
+    const out = get();
+    assert.equal(out.ok, true);
+    assert.equal(out.snsUnread, 1);
+    assert.equal(out.unread, 0);
+  } finally { restoreFetch(); }
+  restoreFetch = installGasGlobals({ UrlFetchApp: { fetchAll: () => { throw new Error('quota'); } } });
+  try {
+    const out = get();
+    assert.equal(out.ok, true);
+    assert.equal(out.snsUnread, null);
+    assert.equal(out.unread, 0);
+  } finally { restoreFetch(); restoreSs(); }
 });
