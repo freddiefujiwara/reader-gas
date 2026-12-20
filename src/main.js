@@ -20,6 +20,7 @@ import {
 // ため集約先として read_states タブを持つことにした (sync_read_states、
 // オーナー専用。設計は DESIGN-read-sync.md)。doPost の list が返す
 // isRead は引き続き常に false で、既読の正本はあくまで端末＋同期。
+// ?rss= の出力は read_states で既読の記事を除き、未読だけを返す。
 // フィード管理も doPost で行う。
 // フィード管理 (listFeeds / saveFeed / deleteFeed / reorderFeeds) はオーナー専用とする。
 // 非公開フラグ (is_private) は廃止し、feeds タブの列自体も撤去した。
@@ -664,7 +665,7 @@ function lookupYouTubeChannelByHandle(handle) {
 // アイテムごとに中継ベース URL を引き直す) をやり直しており、
 // 応答が 7〜31KB と小さい割に実測 4〜10秒かかっていた。データが
 // 変わるのは毎時巡回 (fetchFeeds) と set_star / saveFeed /
-// deleteFeed のアクションだけなので、生成済みの RSS 本文と
+// deleteFeed / sync_read_states のアクションだけなので、生成済みの RSS 本文と
 // audio-urls.json の本文をスクリプトキャッシュに載せて読み取りを
 // 飛ばす。キャッシュが無い・壊れている環境では従来どおり生成に
 // フォールバックし、応答内容は現行と同一に保つ。
@@ -698,7 +699,8 @@ function scriptCache() {
   }
 }
 
-const RSS_CACHE_KEY_PREFIX = 'rss:v1:';
+// v2: 既読フィルタ導入前の本文 (既読を含む) を返さないよう版を上げる。
+const RSS_CACHE_KEY_PREFIX = 'rss:v2:';
 
 // RSS 本文の TTL (秒)。フィードのデータ自体は毎時巡回でしか
 // 変わらないが、enclosure は巡回後に非同期 (自宅サーバー側の
@@ -1000,7 +1002,8 @@ function ytPlayUrl(token, videoId) {
 }
 
 // --- YouTube RSS 出力 (v2: 取得をクライアントへ寄せるための出口) ---
-// YouTube フィードの記事を RSS 2.0 で返す。クライアントはこの URL を
+// YouTube フィードの未読記事だけを RSS 2.0 で返す (既読は
+// filterUnreadArticleRows で生成前に除く)。クライアントはこの URL を
 // 通常のフィード URL と同じ経路で取得する (YouTube 専用の形式は作らない)。
 // guid は動画IDにし、記事IDの互換 (feed_id + guid) を保つ。
 
@@ -1037,6 +1040,19 @@ function articleTimeMs(published, fetched) {
 }
 
 const RSS_MAX_ITEMS = 50;
+
+// RSS には未読だけを出す。既読状態は read_states タブ (端末からの
+// sync_read_states で同期される集約先) を正とし、is_read が真の記事を
+// 除く。read_states に行が無い記事と、未読 (is_read が偽) と記録された
+// 記事は未読として残す (countStatusboardUnread と同じ判定)。
+function filterUnreadArticleRows(articleRows, readStateRows) {
+  const readIds = {};
+  (readStateRows || []).forEach((r) => {
+    if (r && r.article_id && isTruthy(r.is_read)) readIds[String(r.article_id)] = true;
+  });
+  return (Array.isArray(articleRows) ? articleRows : [])
+    .filter((a) => !(a && a.id && readIds[String(a.id)]));
+}
 
 // articleRows は articles タブの行オブジェクト (ARTICLES_HEADERS のキー)。
 // published_at (無ければ fetched_at) の新しい順に最大 RSS_MAX_ITEMS 件。
@@ -3172,6 +3188,12 @@ function handleSyncReadStates(body, nowIso) {
     replaceSheetValues(sheet, [READ_STATES_HEADERS].concat(
       rows.map((r) => [r.article_id, r.is_read, r.updated_at, r.received_at])
     ));
+    // 既読が変わると ?rss= の中身 (未読だけ) も変わるため、全フィードの
+    // RSS キャッシュを落とす。どのフィードの記事かは引かず、まとめて落とす
+    // (次回 ?rss= で再生成されるだけ)。失敗しても同期自体は成功として返す。
+    try {
+      readSheetAsObjects(ss, 'feeds').forEach((f) => { if (f.id) invalidateRssCache(f.id); });
+    } catch (e) { /* TTL で切れる */ }
   }
   const pull = planReadStatesPull(rows, body && body.since, receivedAt);
   return { ok: true, states: pull.states, watermark: pull.watermark, full: pull.full };
@@ -3577,7 +3599,12 @@ function doGet(e) {
       return jsonOutput({ ok: false, error: 'feed_not_found' });
     }
     const allArticles = readSheetAsObjects(ss, 'articles');
-    const rows = allArticles.filter((a) => String(a.feed_id) === rssFeedId);
+    // 既読フィルタ: read_states で既読の記事は RSS に出さない。
+    // read_states タブが無ければ全記事が未読として出る (遅延作成はしない)。
+    const rows = filterUnreadArticleRows(
+      allArticles.filter((a) => String(a.feed_id) === rssFeedId),
+      readSheetAsObjects(ss, READ_STATES_SHEET_NAME)
+    );
     // enclosure は実効スターの付いた動画にだけ付ける (スター制)。
     const starredIds = computeStarredArticleIds(feeds, allArticles, getStarSettings_(ss));
     const starredVideoIds = {};
@@ -3669,4 +3696,4 @@ function doPost(e) {
     return jsonOutput({ ok: false, error: String((err && err.message) || err) });
   }
 }
-export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, normalizeStatusboardFeedKey, statusboardSnsFeedKeys, selectStatusboardSnsFeeds, parseStatusboardFeedEntries, countStatusboardFeedUnread, computeStatusboardSnsUnread, formatJstIso, buildStatusboardSummary, statusboardSummaryResponse, doGet, doPost };
+export { rowsToObjects, articleId, feedIdFromUrl, sha256Hex, sha256HexPure, stripTags, summarize, decodeXmlEntities, toIsoDate, isTruthy, isAllowedIdTokenPayload, verifyIdToken, hashesEqual, isSessionExpired, prunePlan, filterArticles, buildListPayload, audioTriggerConfig, treemapUrlFromResponse, fetchAppSwitcherOverrides, selectFetchTargets, youtubeChannelIdFromUrl, youtubeFeedUrlFromChannelId, youtubePlaylistIdFromUrl, youtubeFeedUrlFromPlaylistId, parseYouTubeChannelUrl, youtubeUploadsPlaylistId, parseYouTubePlaylistItems, parseYouTubeNextPageToken, parseYouTubeChannelTitle, parseYouTubePlaylistTitle, parseYouTubeDurations, parseChannelLookupResponse, lookupYouTubeChannelByHandle, youtubeApiErrorDetail, parseAudioUrlsMap, utf8ByteLength, scriptCache, rssCacheKey, invalidateRssCache, getAudioUrlsMapFromCache, putAudioUrlsMapCache, scriptBaseUrl, fetchAudioUrlsMap, ytPlayUrl, computeStarredArticleIds, planStarredAudioTriggers, fireYouTubeAudioTriggers, escapeXml, videoIdFromLink, toRfc822, filterUnreadArticleRows, buildRssXml, buildFetchUrl, parseFeedUrl, validateFeedInput, buildFeedRow, feedRowValues, normalizeSortOrder, sortDirectionOf, normalizeSyncDeletes, syncDeletesOf, normalizeStarMode, normalizeStarCount, normalizeStarMinSec, starSettingsOf, normalizeStarSettings, parseStarSettingsJson, getStarSettings_, setStarSettings_, handleSetStarSettings, effectiveStarRule, planStarSelection, normalizePastGuard, pastGuardOf, normalizePruneExempt, pruneExemptOf, normalizeFetchMode, fetchModeOf, sanitizeFetchModeReports, planFetchModeUpdates, applyFetchModeReports, feedToApiShape, countUnreadByFeed, remainingRowsAfterDelete, reorderRowsByIds, validateFeedOrder, groupRowsByCategory, regroupFeedsByCategory, shouldTouchSession, appendNewEntries, parseYouTubeSubscriptionsPage, fetchMyYouTubeSubscriptions, planYouTubeSubscriptionSync, syncYouTubeSubscriptions, planPlaylistArticleDeletions, fetchFeeds, issueSession, validateSession, validateShareToken, shareLinkStatus, issueShareLink, getShareLinkStatus, revokeShareLink, handleSaveFeed, handleDeleteFeed, handleSetStar, sanitizeEvent, sanitizeEventBatch, handleLogEvents, aggregateFeedStats, rekeyFeedStats, buildFeedStatsPayload, planEventPrune, pruneOldEvents, maybePruneOldEvents, sanitizeReadStateChange, sanitizeReadStateChanges, applyReadStateChanges, planReadStatesPull, handleSyncReadStates, planReadStatesPrune, pruneOldReadStates, validateStatusboardToken, countStatusboardUnread, normalizeStatusboardFeedKey, statusboardSnsFeedKeys, selectStatusboardSnsFeeds, parseStatusboardFeedEntries, countStatusboardFeedUnread, computeStatusboardSnsUnread, formatJstIso, buildStatusboardSummary, statusboardSummaryResponse, doGet, doPost };
