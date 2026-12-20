@@ -128,6 +128,8 @@ import {
   selectStatusboardSnsFeeds,
   parseStatusboardFeedEntries,
   countStatusboardFeedUnread,
+  statusboardSnsKeyOfFeed,
+  computeStatusboardSnsUnreadDetail,
   computeStatusboardSnsUnread,
   formatJstIso,
   buildStatusboardSummary,
@@ -6011,7 +6013,7 @@ test('doPost: statusboard_summary は専用トークンだけで未読数と確�
     assert.equal(out.ok, true);
     assert.equal(out.unread, 2);
     assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
-    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'unread']);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'snsUnreadBySns', 'unread']);
     // feeds タブが無い (対象フィードなし) ので SNS 未読は分からない
     assert.equal(out.snsUnread, null);
     // 認証失敗は { ok: false } のみ。セッションだけでは通らない
@@ -6040,6 +6042,38 @@ test('doPost: statusboard_summary は STATUSBOARD_TOKEN 未設定なら fail clo
   } finally { restore(); }
 });
 
+test('computeStatusboardSnsUnreadDetail: X / Instagram / Threads 別に分け、取得できない SNS は null', () => {
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'X freddie 通知' }), 'x');
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'X anemone通知' }), 'x');
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'Instagram コメント' }), 'instagram');
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'Instagram DM' }), 'instagram');
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'Threads 返信' }), 'threads');
+  assert.equal(statusboardSnsKeyOfFeed({ title: 'note' }), null);
+  assert.equal(statusboardSnsKeyOfFeed(null), null);
+  const feeds = [
+    { id: 'a', title: 'X freddie通知', url: 'https://example.com/a.xml' },
+    { id: 'b', title: 'X anemone通知', url: 'https://example.com/b.xml' },
+    { id: 'c', title: 'Instagram DM', url: 'https://example.com/c.xml' },
+    { id: 'd', title: 'Threads返信', url: 'https://example.com/d.xml' },
+  ];
+  const bodies = {
+    'https://example.com/a.xml': fakeHttpResponse(200, rssXml([{ guid: 'a1', link: 'https://example.com/a1' }])),
+    'https://example.com/b.xml': fakeHttpResponse(200, rssXml([{ guid: 'b1', link: 'https://example.com/b1' }, { guid: 'b2', link: 'https://example.com/b2' }])),
+    'https://example.com/c.xml': fakeHttpResponse(200, rssXml([])),
+    'https://example.com/d.xml': fakeHttpResponse(500, ''),
+  };
+  const fetchAll = (reqs) => reqs.map((r) => bodies[r.url]);
+  // X は2フィード合算、Instagram は0、Threads は取得失敗で null
+  assert.deepEqual(
+    computeStatusboardSnsUnreadDetail(feeds, [], statusboardSnsFeedKeys(''), SNS_NOW, fetchAll),
+    { total: 3, bySns: { x: 3, instagram: 0, threads: null } }
+  );
+  assert.deepEqual(
+    computeStatusboardSnsUnreadDetail(feeds, [], ['nothing'], SNS_NOW, fetchAll),
+    { total: null, bySns: null }
+  );
+});
+
 test('buildStatusboardSummary: read_states が無ければ全記事が未読になる', () => {
   const ss = new FakeSpreadsheet({
     articles: [ARTICLE_HEADERS_ROW,
@@ -6050,7 +6084,7 @@ test('buildStatusboardSummary: read_states が無ければ全記事が未読に�
   const restore = installSpreadsheet(ss, { STATUSBOARD_TOKEN: 'dummy-token' });
   try {
     assert.deepEqual(buildStatusboardSummary(Date.parse('2026-01-02T03:04:05.000Z')), {
-      ok: true, unread: 2, snsUnread: null, asOf: '2026-01-02T12:04:05+09:00',
+      ok: true, unread: 2, snsUnread: null, snsUnreadBySns: null, asOf: '2026-01-02T12:04:05+09:00',
     });
     assert.equal(ss.sheets['read_states'], undefined);
   } finally { restore(); }
@@ -6076,7 +6110,7 @@ test('doGet: ?action=statusboard_summary&token= は doPost と同じ要約を返
     assert.equal(out.ok, true);
     assert.equal(out.unread, 2);
     assert.match(out.asOf, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+09:00$/);
-    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'unread']);
+    assert.deepEqual(Object.keys(out).sort(), ['asOf', 'ok', 'snsUnread', 'snsUnreadBySns', 'unread']);
     // feeds タブが無い (対象フィードなし) ので SNS 未読は分からない
     assert.equal(out.snsUnread, null);
     // 認証失敗は { ok: false } のみ。セッションだけでは通らない
@@ -6261,7 +6295,9 @@ test('buildStatusboardSummary: feeds タブの対象フィードから snsUnread
   try {
     const before = JSON.stringify(Object.values(ss.sheets).map((s) => s.rows));
     assert.deepEqual(buildStatusboardSummary(SNS_NOW, fetchAll), {
-      ok: true, unread: 1, snsUnread: 2, asOf: '2026-12-18T09:00:00+09:00',
+      ok: true, unread: 1, snsUnread: 2,
+      snsUnreadBySns: { x: null, instagram: 2, threads: null },
+      asOf: '2026-12-18T09:00:00+09:00',
     });
     assert.equal(JSON.stringify(Object.values(ss.sheets).map((s) => s.rows)), before);
   } finally { restore(); }

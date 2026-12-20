@@ -3745,33 +3745,58 @@ function statusboardReadMap(readStateRows) {
   return map;
 }
 
-// SNS 未読の合計。対象フィードが1件も無いか、1件も取得できなければ
-// null (= 分からない)。取得に失敗したフィードは数えない。
+// フィードがどの SNS のものか (純関数)。既定の5件はタイトルで
+// 振り分ける: X 通知2件 -> x、Instagram コメント/DM -> instagram、
+// Threads 返信 -> threads。STATUSBOARD_SNS_FEEDS で対象を差し替えた
+// 場合も、feeds タブのタイトルで同じ振り分けをする。どれにも
+// 当たらないフィードは null (合計には入るが内訳には入らない)。
+function statusboardSnsKeyOfFeed(feed) {
+  const title = normalizeStatusboardFeedKey(feed && feed.title);
+  if (title.startsWith('instagram')) return 'instagram';
+  if (title.startsWith('threads')) return 'threads';
+  if (title.startsWith('x')) return 'x';
+  return null;
+}
+
+// SNS 未読の合計と SNS 別内訳。対象フィードが1件も無いか、1件も
+// 取得できなければ { total: null, bySns: null } (= 分からない)。
+// 取得に失敗したフィードは数えない。内訳は、その SNS のフィードが
+// 1件も取得できなければ null (分からない)、取得できた分だけの
+// 合計を返す (合計と同じ扱い)。
 // fetchAll は差し込み口 (省略時は UrlFetchApp.fetchAll)。
-function computeStatusboardSnsUnread(feeds, readStateRows, keys, nowMs, fetchAll) {
+function computeStatusboardSnsUnreadDetail(feeds, readStateRows, keys, nowMs, fetchAll) {
   const targets = selectStatusboardSnsFeeds(feeds, keys);
-  if (!targets.length) return null;
+  if (!targets.length) return { total: null, bySns: null };
   const doFetchAll = fetchAll || ((reqs) => UrlFetchApp.fetchAll(reqs));
   let responses = [];
   try {
     responses = doFetchAll(targets.map((f) => ({ url: asText(f.url), muteHttpExceptions: true, followRedirects: true }))) || [];
   } catch (e) {
-    return null;
+    return { total: null, bySns: null };
   }
   const readMap = statusboardReadMap(readStateRows);
   let loaded = 0;
   let total = 0;
+  const bySns = { x: null, instagram: null, threads: null };
   targets.forEach((feed, idx) => {
     const res = responses[idx];
     try {
       if (!res || res.getResponseCode() !== 200) return;
-      total += countStatusboardFeedUnread(feed, parseStatusboardFeedEntries(res.getContentText()), readMap, nowMs);
+      const count = countStatusboardFeedUnread(feed, parseStatusboardFeedEntries(res.getContentText()), readMap, nowMs);
+      total += count;
       loaded++;
+      const key = statusboardSnsKeyOfFeed(feed);
+      if (key) bySns[key] = (bySns[key] || 0) + count;
     } catch (e) {
       // このフィードだけ数えない
     }
   });
-  return loaded ? total : null;
+  return loaded ? { total, bySns } : { total: null, bySns: null };
+}
+
+// SNS 未読の合計だけ (従来の戻り値)。
+function computeStatusboardSnsUnread(feeds, readStateRows, keys, nowMs, fetchAll) {
+  return computeStatusboardSnsUnreadDetail(feeds, readStateRows, keys, nowMs, fetchAll).total;
 }
 
 function buildStatusboardSummary(nowMs, fetchAll) {
@@ -3780,18 +3805,22 @@ function buildStatusboardSummary(nowMs, fetchAll) {
   const readStateRows = readSheetAsObjects(ss, READ_STATES_SHEET_NAME);
   const unread = countStatusboardUnread(readSheetAsObjects(ss, 'articles'), readStateRows);
   let snsUnread = null;
+  let snsUnreadBySns = null;
   try {
-    snsUnread = computeStatusboardSnsUnread(
+    const detail = computeStatusboardSnsUnreadDetail(
       readSheetAsObjects(ss, 'feeds'),
       readStateRows,
       statusboardSnsFeedKeys(scriptProperty(STATUSBOARD_SNS_FEEDS_PROP)),
       now,
       fetchAll
     );
+    snsUnread = detail.total;
+    snsUnreadBySns = detail.bySns;
   } catch (e) {
     snsUnread = null;
+    snsUnreadBySns = null;
   }
-  return { ok: true, unread, snsUnread, asOf: formatJstIso(now) };
+  return { ok: true, unread, snsUnread, snsUnreadBySns, asOf: formatJstIso(now) };
 }
 
 // statusboard_summary の応答本体。doPost (body.action / body.token) と
