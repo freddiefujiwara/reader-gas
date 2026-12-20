@@ -1,6 +1,6 @@
 # reader-gas
 
-This Google Apps Script web app is the backend for the RSS reader at `/reader`. The web app uses the `doPost` JSON API to read feeds and articles and to manage feeds. Read status stays on the device. The server does not store it.
+This Google Apps Script web app is the backend for the RSS reader at `/reader`. The web app uses the `doPost` JSON API to read feeds and articles and to manage feeds. Read status is kept on the device and synced to the `read_states` sheet (`sync_read_states`, owner only).
 
 Sign-in works like tweet-gas. The server checks the Google ID token and creates an owner session only for the owner.
 
@@ -110,9 +110,9 @@ The old private flag (`isPrivate`, or the `is_private` column in feeds) was not 
 
 ### GET requests
 
-`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`). A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`. The `statusboard_summary` action also works over GET (`?action=statusboard_summary&token=...`), returning the same summary as the POST form, because the StatusBoard aggregator calls every source with GET. Any failure there returns only `{ok:false}`.
+`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`), with only unread items: articles marked read in `read_states` are left out, and articles with no `read_states` row count as unread. A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`. The `statusboard_summary` action also works over GET (`?action=statusboard_summary&token=...`), returning the same summary as the POST form, because the StatusBoard aggregator calls every source with GET. Any failure there returns only `{ok:false}`.
 
-The app keeps the finished `?rss=` response in CacheService for 20 minutes per feed. On a cache hit, it does not read the sheet. The app clears the affected feed's cache as soon as you add or remove a star (`set_star`), save a feed, or delete one.
+The app keeps the finished `?rss=` response in CacheService for 20 minutes per feed. On a cache hit, it does not read the sheet. The app clears the affected feed's cache as soon as you add or remove a star (`set_star`), save a feed, or delete one. A read-state sync (`sync_read_states`) clears every feed's RSS cache, because the unread-only contents change.
 
 The app also caches `audio-urls.json` for 10 minutes so different feeds can share one download. The file can exceed 100 KB, so it splits the text to stay under the 100 KB limit per cache value. If the cache is missing or broken, the app gets or builds the data again, with the same response.
 

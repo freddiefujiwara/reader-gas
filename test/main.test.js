@@ -74,6 +74,7 @@ import {
   videoIdFromLink,
   toRfc822,
   buildRssXml,
+  filterUnreadArticleRows,
   buildFetchUrl,
   parseFeedUrl,
   validateFeedInput,
@@ -567,7 +568,7 @@ test('star全体設定: handleSetStarSettings は全フィードの RSS キャ�
   const ss = new FakeSpreadsheet({
     feeds: [FEED_HEADERS_ROW, ['feed-a', 'A', 'https://example.com/a.xml', '', '', '', '', '', '', '', '', '', '', '', '', '']],
   });
-  const cache = fakeCacheService({ 'rss:v1:feed-a': 'cached-xml' });
+  const cache = fakeCacheService({ 'rss:v2:feed-a': 'cached-xml' });
   const restore = installGasGlobals({
     SpreadsheetApp: { openById: () => ss },
     PropertiesService: fakePropertiesService({ SPREADSHEET_ID: 'fake-spreadsheet-id' }).service,
@@ -579,7 +580,7 @@ test('star全体設定: handleSetStarSettings は全フィードの RSS キャ�
     const res = handleSetStarSettings({ star_settings: { mode: 'none', count: 3, minSec: 90 } });
     assert.equal(res.ok, true);
     assert.deepEqual(res.star_settings, { mode: 'none', count: 3, minSec: 90 });
-    assert.equal(cache.store.has('rss:v1:feed-a'), false);
+    assert.equal(cache.store.has('rss:v2:feed-a'), false);
   } finally { restore(); }
 });
 
@@ -1581,6 +1582,36 @@ test('doGet: ?rss= は対象フィードの記事だけを RSS で返す', () =>
     assert.ok(xml.includes('動画その1'));
     assert.ok(xml.includes('動画その2'));
     assert.ok(!xml.includes('別フィードの動画'));
+  } finally { restore(); }
+});
+
+test('filterUnreadArticleRows: 既読だけを除き、未読・記録なしは残す', () => {
+  const rows = [{ id: 'art-a' }, { id: 'art-b' }, { id: 'art-c' }, { id: 'art-d' }];
+  const states = [
+    { article_id: 'art-a', is_read: 1 },
+    { article_id: 'art-b', is_read: 0 },
+    { article_id: 'art-c', is_read: 'TRUE' },
+    // art-d は read_states に行が無い = 未読
+  ];
+  assert.deepEqual(filterUnreadArticleRows(rows, states).map((r) => r.id), ['art-b', 'art-d']);
+  assert.deepEqual(filterUnreadArticleRows(rows, []), rows);
+  assert.deepEqual(filterUnreadArticleRows(rows, null), rows);
+  assert.deepEqual(filterUnreadArticleRows(null, states), []);
+});
+
+test('doGet: ?rss= は read_states で既読の記事を出さず、未読だけを返す', () => {
+  const ss = rssTestSpreadsheet();
+  ss.sheets.read_states = new FakeSheet([
+    ['article_id', 'is_read', 'updated_at', 'received_at'],
+    ['row1', 1, '2026-11-14T03:00:00.000Z', '2026-11-14T03:00:00.000Z'],
+    ['row2', 0, '2026-11-14T03:00:00.000Z', '2026-11-14T03:00:00.000Z'],
+  ]);
+  const restore = installSpreadsheet(ss);
+  try {
+    const xml = doGet({ parameter: { rss: 'yt-rakutentech' } }).getContent();
+    assert.equal((xml.match(/<item>/g) || []).length, 1);
+    assert.ok(!xml.includes('動画その1'));
+    assert.ok(xml.includes('動画その2'));
   } finally { restore(); }
 });
 
@@ -3221,13 +3252,13 @@ test('scriptCache: CacheService が無い環境では null、ある環境では�
 });
 
 test('rssCacheKey / invalidateRssCache: キーの形と、対象フィード分だけの削除', () => {
-  assert.equal(rssCacheKey('feed-x'), 'rss:v1:feed-x');
-  const fake = fakeCacheService({ 'rss:v1:feed-x': '<rss/>', 'rss:v1:feed-y': '<rss/>' });
+  assert.equal(rssCacheKey('feed-x'), 'rss:v2:feed-x');
+  const fake = fakeCacheService({ 'rss:v2:feed-x': '<rss/>', 'rss:v2:feed-y': '<rss/>' });
   const restore = installGasGlobals({ CacheService: fake.service });
   try {
     invalidateRssCache('feed-x');
-    assert.equal(fake.store.has('rss:v1:feed-x'), false);
-    assert.equal(fake.store.has('rss:v1:feed-y'), true);
+    assert.equal(fake.store.has('rss:v2:feed-x'), false);
+    assert.equal(fake.store.has('rss:v2:feed-y'), true);
     invalidateRssCache(''); // 空 ID は何もしない
   } finally { restore(); }
   // CacheService が無い環境でも例外にしない
@@ -3391,7 +3422,7 @@ test('doGet: ?rss= の2回目は RSS キャッシュから返し、シートを�
     const first = doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent();
     assert.ok(first.includes('音声つき動画'));
     assert.equal(env.opens(), 1);
-    assert.equal(fake.store.get('rss:v1:yt-audio-feed'), first);
+    assert.equal(fake.store.get('rss:v2:yt-audio-feed'), first);
     const second = doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent();
     assert.equal(second, first);
     assert.equal(env.opens(), 1); // 2回目はシートを開いていない
@@ -3409,7 +3440,7 @@ test('doGet: feed_not_found はキャッシュせず、フィードができれ�
   try {
     const err = JSON.parse(doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent());
     assert.deepEqual(err, { ok: false, error: 'feed_not_found' });
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), false);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), false);
     env.setSpreadsheet(audioRssSpreadsheet('vidCache111'));
     const xml = doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent();
     assert.ok(xml.includes('音声つき動画'));
@@ -3459,7 +3490,7 @@ test('doGet: 100KBを超える RSS 本文はキャッシュに入れない (応�
   try {
     const xml = doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent();
     assert.ok(xml.includes('大きい動画'));
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), false);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), false);
   } finally { restore(); }
 });
 
@@ -3468,10 +3499,10 @@ test('handleSetStar: スターを付け外しすると、そのフィードの R
   const env = rssCacheEnv(fake);
   try {
     doGet({ parameter: { rss: 'yt-audio-feed' } });
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), true);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), true);
     const res = handleSetStar({ id: 'rowA', on: false });
     assert.equal(res.ok, true);
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), false);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), false);
     // 落ちたので次の ?rss= はシートを読み直して再生成する
     const before = env.opens();
     const xml = doGet({ parameter: { rss: 'yt-audio-feed' } }).getContent();
@@ -3485,15 +3516,15 @@ test('handleDeleteFeed / handleSaveFeed: フィードの削除・保存でも RS
   const env = rssCacheEnv(fake);
   try {
     doGet({ parameter: { rss: 'yt-audio-feed' } });
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), true);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), true);
     const saved = handleSaveFeed({ feed: { id: 'yt-audio-feed', title: '音声テスト', url: 'https://www.youtube.com/channel/UCxNfaRC6MbAnwSR1Dqqv69A', category: '音楽' } });
     assert.equal(saved.ok, true);
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), false);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), false);
     doGet({ parameter: { rss: 'yt-audio-feed' } });
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), true);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), true);
     const deleted = handleDeleteFeed({ feedId: 'yt-audio-feed' });
     assert.deepEqual(deleted, { ok: true });
-    assert.equal(fake.store.has('rss:v1:yt-audio-feed'), false);
+    assert.equal(fake.store.has('rss:v2:yt-audio-feed'), false);
   } finally { env.restore(); }
 });
 
@@ -5812,6 +5843,29 @@ test('handleSyncReadStates: read_states タブを遅延作成し、push した�
     assert.deepEqual(ss.sheets['read_states'].rows[1],
       ['art-1', 0, '2026-12-04T01:00:00.000Z', '2026-12-04T02:00:00.000Z']);
   } finally { restore(); }
+});
+
+test('handleSyncReadStates: 既読変更で全フィードの RSS キャッシュが落ちる', () => {
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW,
+      ['feed-a', 'フィードA', 'https://www.youtube.com/channel/UCxNfaRC6MbAnwSR1Dqqv69A', '', '', '', '', '', ''],
+      ['feed-b', 'フィードB', 'https://example.com/feed', '', '', '', '', '', ''],
+    ],
+  });
+  const fake = fakeCacheService({ 'rss:v2:feed-a': '<rss/>', 'rss:v2:feed-b': '<rss/>' });
+  const restoreSheet = installSpreadsheet(ss);
+  const restoreCache = installGasGlobals({ CacheService: fake.service });
+  try {
+    // 変更なしでは落とさない
+    handleSyncReadStates({ changes: [], since: null }, '2026-12-04T00:00:00.000Z');
+    assert.equal(fake.store.has('rss:v2:feed-a'), true);
+    handleSyncReadStates({
+      changes: [{ article_id: 'art-1', is_read: true, updated_at: '2026-12-03T10:00:00.000Z' }],
+      since: null,
+    }, '2026-12-04T00:00:00.000Z');
+    assert.equal(fake.store.has('rss:v2:feed-a'), false);
+    assert.equal(fake.store.has('rss:v2:feed-b'), false);
+  } finally { restoreCache(); restoreSheet(); }
 });
 
 test('doPost sync_read_states: オーナーは実行でき、readonly は forbidden、無セッションは unauthorized', () => {
