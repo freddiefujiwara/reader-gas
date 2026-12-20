@@ -1063,8 +1063,10 @@ function audioTriggerConfig(baseUrl, token) {
   return { baseUrl: base, token: tok };
 }
 // アプリ切り替えリンクの上書き: 構成図 (portfolio-treemap) の
-// 状態埋め込み URL は公開リポジトリへ入れないため、マスター
+// 状態埋め込み URL と在席確認 (presence) のマジックリンクは
+// 公開リポジトリへ入れないため、構成図はマスター
 // データを持つ asset-gas の action=treemap_url から取得し、
+// 在席はスクリプトプロパティ PRESENCE_MAGIC_LINK から読み、
 // list 応答でオーナーセッションにだけ配る。asset-gas 側の
 // 合言葉 (TREEMAP_LINK_TOKEN) と宛先 (ASSET_GAS_EXEC_URL) は
 // スクリプトプロパティ。保有は数ヶ月に一度しか変わらない
@@ -1076,6 +1078,7 @@ const TREEMAP_URL_CACHE_KEY = 'app-switcher:treemap-url:v1';
 const TREEMAP_URL_CACHE_TTL_SEC = 21600;
 const TREEMAP_URL_NEGATIVE_CACHE_TTL_SEC = 600;
 const TREEMAP_URL_PREFIX = 'https://freddiefujiwara.com/portfolio-treemap/';
+const PRESENCE_URL_PREFIX = 'https://freddiefujiwara.com/presence/';
 
 // asset-gas の treemap_url 応答本文から構成図 URL を取り出す
 // (純関数)。ok でない・形が違う・想定外の宛先は空文字。
@@ -1088,16 +1091,31 @@ function treemapUrlFromResponse(jsonText) {
   return url;
 }
 
-// 構成図リンクの上書き { 'portfolio-treemap': url } を返す。
+// 在席確認のマジックリンク (スクリプトプロパティの生値) を
+// 検証する (純関数)。/presence/ 配下の https URL だけを通し、
+// 未設定・想定外の宛先は空文字 (素の /presence/ に落ちる)。
+function presenceMagicLink(raw) {
+  const url = String(raw || '').trim();
+  if (!url.startsWith(PRESENCE_URL_PREFIX) || /\s/.test(url)) return '';
+  return url;
+}
+
+// リンクの上書き { 'portfolio-treemap': url, presence: url } を返す。
 // プロパティ未設定・取得失敗・応答不正は空オブジェクト。
 function fetchAppSwitcherOverrides() {
+  const overrides = {};
+  try {
+    const presence = presenceMagicLink(scriptProperty('PRESENCE_MAGIC_LINK'));
+    if (presence) overrides.presence = presence;
+  } catch (e) { /* 読めなければ素の /presence/ のまま */ }
   const cache = scriptCache();
   if (cache) {
     try {
       const cached = cache.get(TREEMAP_URL_CACHE_KEY);
-      if (cached === 'none') return {};
+      if (cached === 'none') return overrides;
       if (cached && cached.startsWith(TREEMAP_URL_PREFIX)) {
-        return { 'portfolio-treemap': cached };
+        overrides['portfolio-treemap'] = cached;
+        return overrides;
       }
     } catch (e) { /* キャッシュが読めなければ取得し直す */ }
   }
@@ -1124,7 +1142,8 @@ function fetchAppSwitcherOverrides() {
       else cache.put(TREEMAP_URL_CACHE_KEY, 'none', TREEMAP_URL_NEGATIVE_CACHE_TTL_SEC);
     } catch (e) { /* 書けなければ次回も取得するだけ */ }
   }
-  return url ? { 'portfolio-treemap': url } : {};
+  if (url) overrides['portfolio-treemap'] = url;
+  return overrides;
 }
 
 
@@ -2377,7 +2396,8 @@ function buildListPayload(body, opts = {}) {
     }
     const cfg = audioTriggerConfig(scriptBaseUrl('A_ZE_GS_BASE_URL'), rawToken);
     if (cfg) payload.audioTrigger = cfg;
-    // アプリ切り替えリンクの上書き (構成図の状態埋め込み URL) も
+    // アプリ切り替えリンクの上書き (構成図の状態埋め込み URL と
+    // 在席確認のマジックリンク) も
     // オーナーだけに配る。asset-gas から取得し6時間キャッシュする。
     // 取得できなければ付けない (従来 URL のまま)。
     let overrides = {};
