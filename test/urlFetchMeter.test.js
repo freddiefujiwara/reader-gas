@@ -7,6 +7,7 @@ import {
   urlFetchPacificDate_,
   urlFetchStats_,
   flushUrlFetchCount_,
+  flushUrlFetchCountOnExit_,
   doPost,
 } from '../src/main.js';
 
@@ -19,6 +20,7 @@ let props;
 let fetchCalls;
 
 function installGlobals() {
+  delete globalThis.LockService;
   props = {};
   fetchCalls = [];
   globalThis.PropertiesService = {
@@ -121,24 +123,88 @@ test('batches counts in memory and flushes at 50 pending', () => {
   assert.equal(props['urlfetch_count_' + today], '50');
 });
 
-test('flushes on the first fetch at least 10 seconds after the first pending count', () => {
+test('interval-flushes only at 20+ pending; a stats read always flushes', () => {
   const today = urlFetchPacificDate_();
   const realNow = Date.now;
   let now = realNow();
   Date.now = () => now;
   try {
     meteredFetch_('https://example.com/a');
-    now += 9999;
+    now += 10000;
     meteredFetch_('https://example.com/b');
+    // 10 seconds elapsed but only 2 pending (< 20): no write,
+    // the counts stay in memory and keep accumulating.
     assert.equal(props['urlfetch_count_' + today], undefined);
-    now += 1;
-    meteredFetch_('https://example.com/c');
+    // Reading the stats flushes whatever is pending, any count.
+    assert.equal(urlFetchStats_().counts[today], 2);
     assert.equal(props['urlfetch_count_' + today], '2');
-    assert.equal(urlFetchStats_().counts[today], 3);
-    assert.equal(props['urlfetch_count_' + today], '3');
+    // With 20 pending, the first fetch after 10 seconds flushes.
+    for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
+    now += 10000;
+    meteredFetch_('https://example.com/c');
+    assert.equal(props['urlfetch_count_' + today], '22');
+    assert.equal(urlFetchStats_().counts[today], 23);
   } finally {
     Date.now = realNow;
   }
+});
+
+test('exit flush drops fewer than 20 pending and writes 20 or more', () => {
+  const today = urlFetchPacificDate_();
+  for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
+  flushUrlFetchCountOnExit_();
+  assert.equal(props['urlfetch_count_' + today], undefined);
+  assert.equal(urlFetchStats_().counts[today], undefined);
+  for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
+  assert.equal(props['urlfetch_count_' + today], undefined);
+  flushUrlFetchCountOnExit_();
+  assert.equal(props['urlfetch_count_' + today], '20');
+});
+
+test('flushes under the script lock and drops counts when the lock is busy', () => {
+  const today = urlFetchPacificDate_();
+  let tryLockCalls = [];
+  let releaseCalls = 0;
+  let lockFree = true;
+  globalThis.LockService = {
+    getScriptLock: () => ({
+      tryLock: (ms) => { tryLockCalls.push(ms); return lockFree; },
+      releaseLock: () => { releaseCalls += 1; },
+      hasLock: () => false,
+    }),
+  };
+  meteredFetch_('https://example.com/');
+  flushUrlFetchCount_();
+  assert.deepEqual(tryLockCalls, [500]);
+  assert.equal(releaseCalls, 1);
+  assert.equal(props['urlfetch_count_' + today], '1');
+  lockFree = false;
+  meteredFetch_('https://example.com/');
+  flushUrlFetchCount_();
+  assert.equal(props['urlfetch_count_' + today], '1');
+  assert.equal(releaseCalls, 1);
+  delete globalThis.LockService;
+  flushUrlFetchCount_();
+  assert.equal(urlFetchStats_().counts[today], 1);
+});
+
+test('does not release a script lock the caller already holds', () => {
+  const today = urlFetchPacificDate_();
+  let tryLockCalls = 0;
+  let releaseCalls = 0;
+  globalThis.LockService = {
+    getScriptLock: () => ({
+      tryLock: () => { tryLockCalls += 1; return true; },
+      releaseLock: () => { releaseCalls += 1; },
+      hasLock: () => true,
+    }),
+  };
+  meteredFetch_('https://example.com/');
+  flushUrlFetchCount_();
+  assert.equal(props['urlfetch_count_' + today], '1');
+  assert.equal(tryLockCalls, 0);
+  assert.equal(releaseCalls, 0);
+  delete globalThis.LockService;
 });
 
 test('refuses urlfetch_stats without an owner session', () => {
