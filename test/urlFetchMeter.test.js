@@ -6,6 +6,8 @@ import {
   meteredFetchAll_,
   urlFetchPacificDate_,
   urlFetchStats_,
+  flushUrlFetchCount_,
+  doPost,
 } from '../src/main.js';
 
 // UrlFetch consumption meter: daily counts in Script Properties
@@ -46,6 +48,17 @@ function installGlobals() {
       Array.from(createHash('sha256').update(String(text)).digest())
         .map((b) => (b > 127 ? b - 256 : b)),
   };
+  globalThis.ContentService = {
+    createTextOutput: (text) => {
+      const out = {
+        text: text || '',
+        setMimeType: () => out,
+        getContent: () => out.text,
+      };
+      return out;
+    },
+    MimeType: { JSON: 'application/json' },
+  };
 }
 
 const shiftDate = (dateStr, days) => {
@@ -54,7 +67,7 @@ const shiftDate = (dateStr, days) => {
   return d.toISOString().slice(0, 10);
 };
 
-beforeEach(installGlobals);
+beforeEach(() => { flushUrlFetchCount_(); installGlobals(); });
 
 // First on purpose: the old-key cleanup runs once per execution
 // (module state), so it must be exercised before other counts.
@@ -66,6 +79,9 @@ test('counts a fetch under today\'s Pacific key and prunes keys older than 14 da
 
   meteredFetch_('https://example.com/', { muteHttpExceptions: true });
 
+  // Batched in memory: nothing is written until a flush.
+  assert.equal(props['urlfetch_count_' + today], undefined);
+  flushUrlFetchCount_();
   assert.equal(props['urlfetch_count_' + today], '1');
   assert.equal(props['urlfetch_count_' + shiftDate(today, -20)], undefined);
   assert.equal(props['urlfetch_count_' + shiftDate(today, -13)], '50');
@@ -85,13 +101,52 @@ test('accumulates fetch and fetchAll (by request count) onto the existing count'
   ]);
 
   assert.equal(responses.length, 3);
+  assert.equal(props['urlfetch_count_' + today], '5');
+  flushUrlFetchCount_();
   assert.equal(props['urlfetch_count_' + today], '9');
   assert.deepEqual(fetchCalls, [['https://example.com/a', undefined]]);
 });
 
 test('does not create a count for an empty fetchAll', () => {
   meteredFetchAll_([]);
+  flushUrlFetchCount_();
   assert.deepEqual(Object.keys(props).filter((k) => k.startsWith('urlfetch_count_')), []);
+});
+
+test('batches counts in memory and flushes at 50 pending', () => {
+  const today = urlFetchPacificDate_();
+  for (let i = 0; i < 49; i += 1) meteredFetch_('https://example.com/');
+  assert.equal(props['urlfetch_count_' + today], undefined);
+  meteredFetch_('https://example.com/');
+  assert.equal(props['urlfetch_count_' + today], '50');
+});
+
+test('flushes on the first fetch at least 10 seconds after the first pending count', () => {
+  const today = urlFetchPacificDate_();
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    meteredFetch_('https://example.com/a');
+    now += 9999;
+    meteredFetch_('https://example.com/b');
+    assert.equal(props['urlfetch_count_' + today], undefined);
+    now += 1;
+    meteredFetch_('https://example.com/c');
+    assert.equal(props['urlfetch_count_' + today], '2');
+    assert.equal(urlFetchStats_().counts[today], 3);
+    assert.equal(props['urlfetch_count_' + today], '3');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('refuses urlfetch_stats without an owner session', () => {
+  props['urlfetch_count_2026-01-01'] = '7';
+  const denied = doPost({
+    postData: { contents: JSON.stringify({ action: 'urlfetch_stats' }) },
+  });
+  assert.deepEqual(JSON.parse(denied.getContent()), { ok: false, error: 'unauthorized' });
 });
 
 test('uses the Pacific Time date (quota reset), in winter and summer', () => {
