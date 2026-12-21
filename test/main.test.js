@@ -22,7 +22,6 @@ import {
   buildListPayload,
   audioTriggerConfig,
   treemapUrlFromResponse,
-  presenceMagicLink,
   fetchAppSwitcherOverrides,
   selectFetchTargets,
   youtubeChannelIdFromUrl,
@@ -1920,53 +1919,6 @@ test('treemapUrlFromResponse: asset-gas の応答から構成図 URL だけを�
   assert.equal(treemapUrlFromResponse('{"ok":true,"url":""}'), '');
 });
 
-test('presenceMagicLink: /presence/ 配下の URL だけを通す', () => {
-  assert.equal(
-    presenceMagicLink('https://freddiefujiwara.com/presence/DUMMY'),
-    'https://freddiefujiwara.com/presence/DUMMY'
-  );
-  assert.equal(presenceMagicLink('  https://freddiefujiwara.com/presence/DUMMY  '),
-    'https://freddiefujiwara.com/presence/DUMMY');
-  assert.equal(presenceMagicLink(''), '');
-  assert.equal(presenceMagicLink(null), '');
-  assert.equal(presenceMagicLink(undefined), '');
-  assert.equal(presenceMagicLink('https://example.com/presence/DUMMY'), '');
-  assert.equal(presenceMagicLink('https://freddiefujiwara.com/presence'), '');
-  assert.equal(presenceMagicLink('http://freddiefujiwara.com/presence/DUMMY'), '');
-  assert.equal(presenceMagicLink('https://freddiefujiwara.com/presence/DUM MY'), '');
-});
-
-test('fetchAppSwitcherOverrides: 在席マジックリンクは構成図の成否によらず配る', () => {
-  const props = {
-    PRESENCE_MAGIC_LINK: 'https://freddiefujiwara.com/presence/DUMMY',
-  };
-  const store = new Map([['app-switcher:treemap-url:v1', 'none']]);
-  globalThis.PropertiesService = {
-    getScriptProperties: () => ({ getProperty: (k) => (k in props ? props[k] : null) }),
-  };
-  globalThis.CacheService = {
-    getScriptCache: () => ({
-      get: (k) => (store.has(k) ? store.get(k) : null),
-      put: (k, v) => { store.set(k, v); },
-    }),
-  };
-  try {
-    // 構成図が失敗キャッシュ中でも在席だけは配る。
-    assert.deepEqual(fetchAppSwitcherOverrides(), {
-      presence: 'https://freddiefujiwara.com/presence/DUMMY',
-    });
-    // 不正なプロパティ値は配らない (素の /presence/ に落ちる)。
-    props.PRESENCE_MAGIC_LINK = 'https://example.com/presence/DUMMY';
-    assert.deepEqual(fetchAppSwitcherOverrides(), {});
-    // 未設定でも配らない。
-    delete props.PRESENCE_MAGIC_LINK;
-    assert.deepEqual(fetchAppSwitcherOverrides(), {});
-  } finally {
-    delete globalThis.PropertiesService;
-    delete globalThis.CacheService;
-  }
-});
-
 test('fetchAppSwitcherOverrides: asset-gas から取得し6時間キャッシュ、失敗は10分覚える', () => {
   const props = {
     ASSET_GAS_EXEC_URL: 'https://script.example/exec',
@@ -2070,7 +2022,6 @@ test('buildListPayload: 音声抽出の依頼設定はオーナー指定のと�
     const owner = buildListPayload({}, { includeAudioTrigger: true });
     assert.deepEqual(owner.audioTrigger, { baseUrl: 'https://ze.example', token: 'token-1' });
     assert.deepEqual(owner.appSwitcherOverrides, {
-      presence: 'https://freddiefujiwara.com/presence/DUMMY',
       'portfolio-treemap': 'https://freddiefujiwara.com/portfolio-treemap/DUMMY',
     });
     // 読み取り専用 (フラグなし・false) では、プロパティがあっても出さない。
@@ -2078,11 +2029,10 @@ test('buildListPayload: 音声抽出の依頼設定はオーナー指定のと�
     assert.ok(!('appSwitcherOverrides' in buildListPayload({})));
     assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: false })));
     assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: false })));
-    // プロパティ未設定なら、オーナーでも含めない。
+    // 構成図の設定がなければ、在席用の旧設定が残っていても上書きしない。
     delete props.A_ZE_GS_TOKEN;
     assert.ok(!('audioTrigger' in buildListPayload({}, { includeAudioTrigger: true })));
     delete props.TREEMAP_LINK_TOKEN;
-    delete props.PRESENCE_MAGIC_LINK;
     assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: true })));
     delete props.A_ZE_GS_BASE_URL;
     props.A_ZE_GS_TOKEN = 'token-1';
