@@ -1062,23 +1062,14 @@ function audioTriggerConfig(baseUrl, token) {
   if (!base || !tok) return null;
   return { baseUrl: base, token: tok };
 }
-// アプリ切り替えリンクの上書き: 構成図 (portfolio-treemap) の
-// 状態埋め込み URL と在席確認 (presence) のマジックリンクは
-// 公開リポジトリへ入れないため、構成図はマスター
-// データを持つ asset-gas の action=treemap_url から取得し、
-// 在席はスクリプトプロパティ PRESENCE_MAGIC_LINK から読み、
-// list 応答でオーナーセッションにだけ配る。asset-gas 側の
-// 合言葉 (TREEMAP_LINK_TOKEN) と宛先 (ASSET_GAS_EXEC_URL) は
-// スクリプトプロパティ。保有は数ヶ月に一度しか変わらない
-// ため、取得結果は CacheService に上限の6時間キャッシュし
-// (asset-gas 側も同じ TTL でキャッシュする)、list のたびに
-// asset-gas を叩かない。取得失敗時は従来 URL (状態なし) に
-// 落とし、失敗自体も10分だけ覚えて連続取得を避ける。
+// アプリ切り替えリンクの上書きは構成図だけ。/presence/ は既定 URL のまま。
+// 構成図の状態埋め込み URL は asset-gas の action=treemap_url から取得し、
+// list 応答でオーナーセッションにだけ配る。合言葉と宛先は
+// スクリプトプロパティに置く。取得成功は6時間、失敗は10分キャッシュする。
 const TREEMAP_URL_CACHE_KEY = 'app-switcher:treemap-url:v1';
 const TREEMAP_URL_CACHE_TTL_SEC = 21600;
 const TREEMAP_URL_NEGATIVE_CACHE_TTL_SEC = 600;
 const TREEMAP_URL_PREFIX = 'https://freddiefujiwara.com/portfolio-treemap/';
-const PRESENCE_URL_PREFIX = 'https://freddiefujiwara.com/presence/';
 
 // asset-gas の treemap_url 応答本文から構成図 URL を取り出す
 // (純関数)。ok でない・形が違う・想定外の宛先は空文字。
@@ -1091,23 +1082,9 @@ function treemapUrlFromResponse(jsonText) {
   return url;
 }
 
-// 在席確認のマジックリンク (スクリプトプロパティの生値) を
-// 検証する (純関数)。/presence/ 配下の https URL だけを通し、
-// 未設定・想定外の宛先は空文字 (素の /presence/ に落ちる)。
-function presenceMagicLink(raw) {
-  const url = String(raw || '').trim();
-  if (!url.startsWith(PRESENCE_URL_PREFIX) || /\s/.test(url)) return '';
-  return url;
-}
-
-// リンクの上書き { 'portfolio-treemap': url, presence: url } を返す。
-// プロパティ未設定・取得失敗・応答不正は空オブジェクト。
+// 構成図の上書き URL を返す。未設定・取得失敗・応答不正なら空オブジェクト。
 function fetchAppSwitcherOverrides() {
   const overrides = {};
-  try {
-    const presence = presenceMagicLink(scriptProperty('PRESENCE_MAGIC_LINK'));
-    if (presence) overrides.presence = presence;
-  } catch (e) { /* 読めなければ素の /presence/ のまま */ }
   const cache = scriptCache();
   if (cache) {
     try {
@@ -2396,9 +2373,7 @@ function buildListPayload(body, opts = {}) {
     }
     const cfg = audioTriggerConfig(scriptBaseUrl('A_ZE_GS_BASE_URL'), rawToken);
     if (cfg) payload.audioTrigger = cfg;
-    // アプリ切り替えリンクの上書き (構成図の状態埋め込み URL と
-    // 在席確認のマジックリンク) も
-    // オーナーだけに配る。asset-gas から取得し6時間キャッシュする。
+    // 構成図のアプリ切り替えリンクの上書きもオーナーだけに配る。
     // 取得できなければ付けない (従来 URL のまま)。
     let overrides = {};
     try {
