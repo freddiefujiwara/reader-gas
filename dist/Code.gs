@@ -315,6 +315,82 @@ function starredAudioFromGroups({ order, byFeedId }, globalSettings, hasFreshAud
 // star_mode 列) があればそちらを優先する。
 
 const ALLOWED_EMAIL_PROP = 'ALLOWED_EMAIL';
+
+// --- UrlFetch consumption meter ---
+// Counts UrlFetchApp.fetch / fetchAll calls per Pacific Time day
+// (the Apps Script UrlFetch quota resets at midnight Pacific) in
+// Script Properties under urlfetch_count_YYYY-MM-DD, keeping the
+// most recent 14 days. Metering never breaks the caller: every
+// failure is swallowed, and metering itself uses no UrlFetch.
+// Read the counts back with action=urlfetch_stats.
+const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+const URLFETCH_COUNT_KEEP_DAYS_ = 14;
+let urlFetchCleanupDate_ = '';
+
+function urlFetchPacificDate_(now) {
+  const date = now || new Date();
+  try {
+    const formatted = Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch (err) { /* fall through to Intl */ }
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(date);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch (err) { /* fall through to UTC */ }
+  return date.toISOString().slice(0, 10);
+}
+
+function recordUrlFetch_(count) {
+  try {
+    const n = Number(count);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const props = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_();
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(props.getProperty(key), 10);
+    props.setProperty(key, String((Number.isFinite(current) ? current : 0) + n));
+    if (urlFetchCleanupDate_ !== today) {
+      urlFetchCleanupDate_ = today;
+      const cutoff = new Date(today + 'T00:00:00Z');
+      cutoff.setUTCDate(cutoff.getUTCDate() - (URLFETCH_COUNT_KEEP_DAYS_ - 1));
+      const cutoffKey = URLFETCH_COUNT_PREFIX_ + cutoff.toISOString().slice(0, 10);
+      const all = props.getProperties ? props.getProperties() : {};
+      Object.keys(all || {}).forEach((k) => {
+        if (/^urlfetch_count_\d{4}-\d{2}-\d{2}$/.test(k) && k < cutoffKey) {
+          try { props.deleteProperty(k); } catch (err) { /* ignore */ }
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the caller */ }
+}
+
+function meteredFetch_(url, params) {
+  recordUrlFetch_(1);
+  return params === undefined ? UrlFetchApp.fetch(url) : UrlFetchApp.fetch(url, params);
+}
+
+function meteredFetchAll_(requests) {
+  recordUrlFetch_(Array.isArray(requests) ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+
+function urlFetchStats_() {
+  const counts = {};
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const all = props.getProperties ? props.getProperties() : {};
+    Object.keys(all || {}).sort().forEach((k) => {
+      const match = /^urlfetch_count_(\d{4}-\d{2}-\d{2})$/.exec(k);
+      if (!match) return;
+      const value = parseInt(all[k], 10);
+      counts[match[1]] = Number.isFinite(value) ? value : 0;
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return { ok: true, counts };
+}
+
 const TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
 const OWNER_SHEET_NAME = 'owner_sessions';
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -831,7 +907,7 @@ function attachYouTubeDurations(entries, apiKey) {
     const apiUrl = 'https://www.googleapis.com/youtube/v3/videos?part=contentDetails'
       + '&id=' + encodeURIComponent(ids.slice(0, 50).join(','))
       + '&key=' + encodeURIComponent(apiKey);
-    const res = UrlFetchApp.fetch(apiUrl, { method: 'get', muteHttpExceptions: true });
+    const res = meteredFetch_(apiUrl, { method: 'get', muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) return;
     const durations = parseYouTubeDurations(res.getContentText());
     (entries || []).forEach((entry) => {
@@ -885,7 +961,7 @@ function lookupYouTubeChannelByHandle(handle) {
     const apiUrl = 'https://www.googleapis.com/youtube/v3/channels?part=snippet'
       + '&forHandle=' + encodeURIComponent('@' + String(handle || ''))
       + '&key=' + encodeURIComponent(apiKey);
-    const res = UrlFetchApp.fetch(apiUrl, { method: 'get', muteHttpExceptions: true });
+    const res = meteredFetch_(apiUrl, { method: 'get', muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) return null;
     return parseChannelLookupResponse(res.getContentText());
   } catch (e) {
@@ -1102,7 +1178,7 @@ function fetchAppSwitcherOverrides() {
     const token = String(scriptProperty('TREEMAP_LINK_TOKEN') || '').trim();
     if (execUrl && token) {
       const sep = execUrl.includes('?') ? '&' : '?';
-      const res = UrlFetchApp.fetch(
+      const res = meteredFetch_(
         execUrl + sep + 'action=treemap_url&token=' + encodeURIComponent(token),
         { method: 'get', muteHttpExceptions: true }
       );
@@ -1181,7 +1257,7 @@ function fetchAudioUrlsMap(forceRefresh) {
     }
   }
   try {
-    const res = UrlFetchApp.fetch(jsonUrl, { method: 'get', muteHttpExceptions: true });
+    const res = meteredFetch_(jsonUrl, { method: 'get', muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) return {};
     const text = res.getContentText();
     const map = parseAudioUrlsMap(text);
@@ -1521,7 +1597,7 @@ function isAllowedIdTokenPayload(json, clientId) {
 
 function verifyIdToken(idToken) {
   if (!idToken) return null;
-  const res = UrlFetchApp.fetch(TOKENINFO_URL + '?id_token=' + encodeURIComponent(String(idToken)), {
+  const res = meteredFetch_(TOKENINFO_URL + '?id_token=' + encodeURIComponent(String(idToken)), {
     method: 'get',
     muteHttpExceptions: true,
   });
@@ -1801,7 +1877,7 @@ function resolveFireTrigger(fireTrigger) {
 function fireYouTubeAudioTrigger(videoId, token) {
   const base = scriptBaseUrl('A_ZE_GS_BASE_URL');
   if (!base) return;
-  UrlFetchApp.fetch(base + '/yt-audio/' + encodeURIComponent(String(videoId || '')), {
+  meteredFetch_(base + '/yt-audio/' + encodeURIComponent(String(videoId || '')), {
     method: 'get',
     headers: { 'X-Api-Token': String(token || '') },
     muteHttpExceptions: true,
@@ -2034,7 +2110,7 @@ function lookupYouTubeTitle(endpoint, id, apiKey) {
     const apiUrl = 'https://www.googleapis.com/youtube/v3/' + endpoint + '?part=snippet'
       + '&id=' + encodeURIComponent(id)
       + '&key=' + encodeURIComponent(apiKey);
-    const res = UrlFetchApp.fetch(apiUrl, { method: 'get', muteHttpExceptions: true });
+    const res = meteredFetch_(apiUrl, { method: 'get', muteHttpExceptions: true });
     if (res.getResponseCode() !== 200) return '';
     return firstSnippetTitle(res.getContentText());
   } catch (e) {
@@ -2101,7 +2177,7 @@ function fetchYouTubePlaylistFeed(ss, articlesSheet, feed, playlistId, apiKey, e
       + '&playlistId=' + encodeURIComponent(playlistId)
       + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '')
       + '&key=' + encodeURIComponent(apiKey);
-    const res = UrlFetchApp.fetch(apiUrl, { method: 'get', muteHttpExceptions: true });
+    const res = meteredFetch_(apiUrl, { method: 'get', muteHttpExceptions: true });
     const code = res.getResponseCode();
     if (code !== 200) throw new Error('YouTube API HTTP ' + code + youtubeApiErrorDetail(res.getContentText()));
     const bodyText = res.getContentText();
@@ -2205,7 +2281,7 @@ function fetchFeeds(fireTrigger) {
         const apiUrl = 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=20'
           + '&playlistId=' + encodeURIComponent(uploadsId)
           + '&key=' + encodeURIComponent(youtubeApiKey);
-        const res = UrlFetchApp.fetch(apiUrl, { method: 'get', muteHttpExceptions: true });
+        const res = meteredFetch_(apiUrl, { method: 'get', muteHttpExceptions: true });
         const code = res.getResponseCode();
         if (code !== 200) throw new Error('YouTube API HTTP ' + code + youtubeApiErrorDetail(res.getContentText()));
         const entries = parseYouTubePlaylistItems(res.getContentText(), feed);
@@ -3758,11 +3834,11 @@ function statusboardSnsKeyOfFeed(feed) {
 // 取得に失敗したフィードは数えない。内訳は、その SNS のフィードが
 // 1件も取得できなければ null (分からない)、取得できた分だけの
 // 合計を返す (合計と同じ扱い)。
-// fetchAll は差し込み口 (省略時は UrlFetchApp.fetchAll)。
+// fetchAll は差し込み口 (省略時は meteredFetchAll_、計測付き)。
 function computeStatusboardSnsUnreadDetail(feeds, readStateRows, keys, nowMs, fetchAll) {
   const targets = selectStatusboardSnsFeeds(feeds, keys);
   if (!targets.length) return { total: null, bySns: null };
-  const doFetchAll = fetchAll || ((reqs) => UrlFetchApp.fetchAll(reqs));
+  const doFetchAll = fetchAll || ((reqs) => meteredFetchAll_(reqs));
   let responses = [];
   try {
     responses = doFetchAll(targets.map((f) => ({ url: asText(f.url), muteHttpExceptions: true, followRedirects: true }))) || [];
@@ -3935,6 +4011,7 @@ function doPost(e) {
       log_events: () => handleLogEvents(body),
       sync_read_states: () => handleSyncReadStates(body),
       feed_stats: () => buildFeedStatsPayload(),
+      urlfetch_stats: () => urlFetchStats_(),
     };
     if (Object.prototype.hasOwnProperty.call(ownerActions, action)) {
       if (session.role !== 'owner') return jsonOutput({ ok: false, error: 'forbidden' });
