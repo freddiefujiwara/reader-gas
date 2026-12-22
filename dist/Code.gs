@@ -1321,6 +1321,73 @@ function fetchAppSwitcherOverrides() {
   return overrides;
 }
 
+// アプリ切り替えシートの並び順。端末がローカルファーストで保存し、
+// 既読同期 (sync_read_states) に相乗りして送ってくる。サーバーは
+// スクリプトプロパティ APP_SWITCHER_ORDER に JSON
+// { order: [id...], updated_at: ISO } で1件だけ持ち、list 応答と
+// sync_read_states 応答でオーナーセッションにだけ配る。競合は
+// updated_at の最終書き込み優先 (既読と同じ)。
+const APP_SWITCHER_ORDER_PROP = 'APP_SWITCHER_ORDER';
+// 既知のアプリ id (reader の app-switcher.js の APP_LINKS のパスから
+// スラッシュを除いたもの)。アプリを足したらここにも足す。
+const APP_SWITCHER_KNOWN_IDS = [
+  'blog', 'everything-i-own-admin', 'tweet', 'alarm', 'health', 'asset',
+  'portfolio-treemap', 'social', 'bucket-list-admin', 'xuexi', 'reader',
+  'music-admin', 'ai', 'gmail', 'tasks', 'presence', 'whiteboard',
+];
+const APP_SWITCHER_ORDER_MAX = 32;
+
+// 並び順の申告・保存値を検証して { order, updated_at } にする純関数。
+// 既知 id の部分集合・重複なし・件数上限を満たさないものは null
+// (申告は拒否し、壊れた保存値は配らない)。空配列はリセットとして
+// 通す。updated_at がサーバー時刻より24時間以上先なら丸める
+// (既読同期と同じ時計ずれ対策)。
+function sanitizeAppSwitcherOrder(raw, nowMs) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!Array.isArray(raw.order) || raw.order.length > APP_SWITCHER_ORDER_MAX) return null;
+  const known = {};
+  APP_SWITCHER_KNOWN_IDS.forEach((id) => { known[id] = true; });
+  const seen = {};
+  const order = [];
+  for (const id of raw.order) {
+    if (typeof id !== 'string' || !known[id] || seen[id]) return null;
+    seen[id] = true;
+    order.push(id);
+  }
+  const updatedMs = Date.parse(asText(raw.updated_at));
+  if (!Number.isFinite(updatedMs)) return null;
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const clampedMs = updatedMs > now + READ_SYNC_FUTURE_CLAMP_MS ? now : updatedMs;
+  return { order, updated_at: new Date(clampedMs).toISOString() };
+}
+
+// 保存済みの並び順を読む。未設定・壊れた値は null。
+function getAppSwitcherOrder_() {
+  try {
+    const text = scriptProperty(APP_SWITCHER_ORDER_PROP);
+    if (!text) return null;
+    return sanitizeAppSwitcherOrder(JSON.parse(text));
+  } catch (e) {
+    return null;
+  }
+}
+
+// 申告を最終書き込み優先で取り込み、現在の保存値を返す。
+// 古い申告・不正な申告では上書きしない。
+function applyAppSwitcherOrder(raw, nowMs) {
+  const incoming = sanitizeAppSwitcherOrder(raw, nowMs);
+  const current = getAppSwitcherOrder_();
+  if (!incoming) return current;
+  if (current && !(incoming.updated_at > current.updated_at)) return current;
+  try {
+    PropertiesService.getScriptProperties()
+      .setProperty(APP_SWITCHER_ORDER_PROP, JSON.stringify(incoming));
+  } catch (e) {
+    return current;
+  }
+  return incoming;
+}
+
 
 // audio-urls.json の本文を videoId -> { url, ts, dur? } のマップとして
 // 読む (純関数)。JSON でない・オブジェクトでない場合は空マップにする。
@@ -2583,6 +2650,9 @@ function buildListPayload(body, opts = {}) {
       overrides = {};
     }
     if (Object.keys(overrides).length) payload.appSwitcherOverrides = overrides;
+    // アプリ並び順もオーナーだけに配る (未保存・壊れた値は付けない)。
+    const appOrder = getAppSwitcherOrder_();
+    if (appOrder) payload.appSwitcherOrder = appOrder;
   }
   return payload;
 }
@@ -3627,7 +3697,12 @@ function handleSyncReadStates(body, nowIso) {
     } catch (e) { /* TTL で切れる */ }
   }
   const pull = planReadStatesPull(rows, body && body.since, receivedAt);
-  return { ok: true, states: pull.states, watermark: pull.watermark, full: pull.full };
+  const result = { ok: true, states: pull.states, watermark: pull.watermark, full: pull.full };
+  // アプリ並び順の相乗り申告を取り込み、現在の値を返す (申告が
+  // 無い回も、他端末の変更を受け取れるよう現在の値を返す)。
+  const appOrder = applyAppSwitcherOrder(body && body.appSwitcherOrder, nowMs);
+  if (appOrder) result.appSwitcherOrder = appOrder;
+  return result;
 }
 
 // 180日超の既読状態の間引き計画を立てる純関数 (planEventPrune と同型)。

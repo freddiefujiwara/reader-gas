@@ -119,6 +119,9 @@ import {
   applyReadStateChanges,
   planReadStatesPull,
   handleSyncReadStates,
+  sanitizeAppSwitcherOrder,
+  getAppSwitcherOrder_,
+  applyAppSwitcherOrder,
   planReadStatesPrune,
   pruneOldReadStates,
   validateStatusboardToken,
@@ -6354,4 +6357,87 @@ test('doPost fetch_proxy_token: オーナーだけが取得でき、未設定な
     const owner = issueSession('owner');
     assert.deepEqual(post({ action: 'fetch_proxy_token', sessionToken: owner.sessionToken }), { ok: true, token: '' });
   } finally { restore(); }
+});
+
+test('sanitizeAppSwitcherOrder: 既知idの部分集合だけ通し、不正は null', () => {
+  const now = Date.parse('2026-12-22T12:00:00.000Z');
+  assert.deepEqual(
+    sanitizeAppSwitcherOrder({ order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' }, now),
+    { order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' });
+  // 空配列はリセットとして通る
+  assert.deepEqual(
+    sanitizeAppSwitcherOrder({ order: [], updated_at: '2026-12-22T01:00:00.000Z' }, now),
+    { order: [], updated_at: '2026-12-22T01:00:00.000Z' });
+  assert.equal(sanitizeAppSwitcherOrder({ order: ['nope'], updated_at: '2026-12-22T01:00:00.000Z' }, now), null);
+  assert.equal(sanitizeAppSwitcherOrder({ order: ['ai', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' }, now), null);
+  assert.equal(sanitizeAppSwitcherOrder({ order: Array(33).fill('ai'), updated_at: '2026-12-22T01:00:00.000Z' }, now), null);
+  assert.equal(sanitizeAppSwitcherOrder({ order: ['ai'], updated_at: 'x' }, now), null);
+  assert.equal(sanitizeAppSwitcherOrder(null, now), null);
+  // 未来すぎる updated_at はサーバー時刻に丸める
+  assert.deepEqual(
+    sanitizeAppSwitcherOrder({ order: ['ai'], updated_at: '2027-01-01T00:00:00.000Z' }, now),
+    { order: ['ai'], updated_at: '2026-12-22T12:00:00.000Z' });
+});
+
+test('applyAppSwitcherOrder: 最終書き込み優先で保存し、古い・不正な申告では上書きしない', () => {
+  const fake = fakePropertiesService({});
+  const restore = installGasGlobals({ PropertiesService: fake.service });
+  try {
+    assert.equal(getAppSwitcherOrder_(), null);
+    assert.deepEqual(
+      applyAppSwitcherOrder({ order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' }),
+      { order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' });
+    assert.deepEqual(JSON.parse(fake.store.APP_SWITCHER_ORDER),
+      { order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' });
+    // 古い申告・同点・不正な申告は保存値を守る
+    assert.deepEqual(
+      applyAppSwitcherOrder({ order: ['blog'], updated_at: '2026-12-22T00:00:00.000Z' }).order,
+      ['whiteboard', 'ai']);
+    assert.deepEqual(
+      applyAppSwitcherOrder({ order: ['blog'], updated_at: '2026-12-22T01:00:00.000Z' }).order,
+      ['whiteboard', 'ai']);
+    assert.deepEqual(
+      applyAppSwitcherOrder({ order: ['nope'], updated_at: '2026-12-22T02:00:00.000Z' }).order,
+      ['whiteboard', 'ai']);
+    // 新しい申告で上書きされる
+    assert.deepEqual(
+      applyAppSwitcherOrder({ order: ['blog'], updated_at: '2026-12-22T02:00:00.000Z' }).order,
+      ['blog']);
+    // 壊れた保存値は配らない
+    fake.store.APP_SWITCHER_ORDER = '{broken';
+    assert.equal(getAppSwitcherOrder_(), null);
+  } finally { restore(); }
+});
+
+test('buildListPayload: アプリ並び順はオーナーだけに配る', () => {
+  const tables = {
+    feeds: [FEED_HEADERS_ROW],
+    articles: [ARTICLE_HEADERS_ROW],
+  };
+  const ss = {
+    getSheetByName(name) {
+      const values = tables[name];
+      if (!values) return null;
+      return { getDataRange: () => ({ getValues: () => values }) };
+    },
+  };
+  const props = {
+    SPREADSHEET_ID: 'fake-id',
+    APP_SWITCHER_ORDER: JSON.stringify({ order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' }),
+  };
+  globalThis.PropertiesService = {
+    getScriptProperties: () => ({ getProperty: (k) => (k in props ? props[k] : null) }),
+  };
+  globalThis.SpreadsheetApp = { openById: () => ss };
+  try {
+    assert.deepEqual(buildListPayload({}, { includeAudioTrigger: true }).appSwitcherOrder,
+      { order: ['whiteboard', 'ai'], updated_at: '2026-12-22T01:00:00.000Z' });
+    assert.ok(!('appSwitcherOrder' in buildListPayload({})));
+    assert.ok(!('appSwitcherOrder' in buildListPayload({}, { includeAudioTrigger: false })));
+    props.APP_SWITCHER_ORDER = '{broken';
+    assert.ok(!('appSwitcherOrder' in buildListPayload({}, { includeAudioTrigger: true })));
+  } finally {
+    delete globalThis.PropertiesService;
+    delete globalThis.SpreadsheetApp;
+  }
 });
