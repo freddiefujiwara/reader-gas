@@ -4096,6 +4096,14 @@ function doGet_(e) {
   return jsonOutput({ ok: true, service: 'reader-gas' });
 }
 
+// 予備プロキシ用トークンの配信 (オーナーセッションのみ)。
+// 公開ビルドへ埋め込まず、認証後にフロントが実行時に取得する。
+// 値はスクリプトプロパティ FETCH_PROXY_TOKEN に置く。
+// 未設定なら空文字を返し、フロントはメイン側のみで取得する。
+function fetchProxyTokenPayload_() {
+  return { ok: true, token: scriptProperty('FETCH_PROXY_TOKEN') || '' };
+}
+
 function doPost(e) {
   try { return doPost_(e); } finally { flushUrlFetchCountOnExit_(); }
 }
@@ -4140,6 +4148,7 @@ function doPost_(e) {
       sync_read_states: () => handleSyncReadStates(body),
       feed_stats: () => buildFeedStatsPayload(),
       urlfetch_stats: () => urlFetchStats_(),
+      fetch_proxy_token: () => fetchProxyTokenPayload_(),
     };
     if (Object.prototype.hasOwnProperty.call(ownerActions, action)) {
       if (session.role !== 'owner') return jsonOutput({ ok: false, error: 'forbidden' });

@@ -6337,3 +6337,21 @@ test('doGet: statusboard_summary は UrlFetchApp.fetchAll で SNS フィード�
     assert.equal(out.unread, 0);
   } finally { restoreFetch(); restoreSs(); }
 });
+
+test('doPost fetch_proxy_token: オーナーだけが取得でき、未設定なら空文字', () => {
+  const ss = new FakeSpreadsheet({ feeds: [FEED_HEADERS_ROW], articles: [ARTICLE_HEADERS_ROW] });
+  const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
+  let restore = installSpreadsheet(ss, { FETCH_PROXY_TOKEN: 'dummy-proxy-token' });
+  try {
+    const owner = issueSession('owner');
+    assert.deepEqual(post({ action: 'fetch_proxy_token', sessionToken: owner.sessionToken }), { ok: true, token: 'dummy-proxy-token' });
+    const readonly = issueSession('readonly');
+    assert.deepEqual(post({ action: 'fetch_proxy_token', sessionToken: readonly.sessionToken }), { ok: false, error: 'forbidden' });
+    assert.deepEqual(post({ action: 'fetch_proxy_token' }), { ok: false, error: 'unauthorized' });
+  } finally { restore(); }
+  restore = installSpreadsheet(ss);
+  try {
+    const owner = issueSession('owner');
+    assert.deepEqual(post({ action: 'fetch_proxy_token', sessionToken: owner.sessionToken }), { ok: true, token: '' });
+  } finally { restore(); }
+});
