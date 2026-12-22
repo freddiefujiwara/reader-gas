@@ -8,12 +8,14 @@ import {
   urlFetchStats_,
   flushUrlFetchCount_,
   flushUrlFetchCountOnExit_,
+  doGet,
   doPost,
 } from '../src/main.js';
 
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
-// action=urlfetch_stats (owner-only doPost action). Fixtures are
+// action=urlfetch_stats (owner session, or the dedicated
+// URLFETCH_STATS_TOKEN). Fixtures are
 // dummy data only.
 
 let props;
@@ -205,6 +207,53 @@ test('does not release a script lock the caller already holds', () => {
   assert.equal(tryLockCalls, 0);
   assert.equal(releaseCalls, 0);
   delete globalThis.LockService;
+});
+
+test('serves urlfetch_stats behind URLFETCH_STATS_TOKEN only (GET and POST)', () => {
+  props.URLFETCH_STATS_TOKEN = 'stats-token';
+  props['urlfetch_count_2026-01-01'] = '7';
+  const viaGet = doGet({
+    parameter: { action: 'urlfetch_stats', token: 'stats-token' },
+  });
+  assert.deepEqual(JSON.parse(viaGet.getContent()), {
+    ok: true,
+    counts: { '2026-01-01': 7 },
+  });
+  const viaPost = doPost({
+    postData: {
+      contents: JSON.stringify({ action: 'urlfetch_stats', token: 'stats-token' }),
+    },
+  });
+  assert.deepEqual(JSON.parse(viaPost.getContent()), {
+    ok: true,
+    counts: { '2026-01-01': 7 },
+  });
+  for (const token of ['wrong', 'stats-tokem', undefined]) {
+    const denied = doGet({ parameter: { action: 'urlfetch_stats', token } });
+    assert.deepEqual(JSON.parse(denied.getContent()), { ok: false, error: 'unauthorized' });
+  }
+  // The stats token unlocks nothing else.
+  const other = doPost({
+    postData: {
+      contents: JSON.stringify({ action: 'listFeeds', token: 'stats-token' }),
+    },
+  });
+  assert.deepEqual(JSON.parse(other.getContent()), { ok: false, error: 'unauthorized' });
+});
+
+test('fails the stats token entry closed while URLFETCH_STATS_TOKEN is unset or empty', () => {
+  props['urlfetch_count_2026-01-01'] = '7';
+  const denied = doGet({
+    parameter: { action: 'urlfetch_stats', token: 'stats-token' },
+  });
+  assert.deepEqual(JSON.parse(denied.getContent()), { ok: false, error: 'unauthorized' });
+  props.URLFETCH_STATS_TOKEN = '';
+  const deniedEmpty = doPost({
+    postData: {
+      contents: JSON.stringify({ action: 'urlfetch_stats', token: '' }),
+    },
+  });
+  assert.deepEqual(JSON.parse(deniedEmpty.getContent()), { ok: false, error: 'unauthorized' });
 });
 
 test('refuses urlfetch_stats without an owner session', () => {

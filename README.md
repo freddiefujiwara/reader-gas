@@ -110,7 +110,7 @@ The old private flag (`isPrivate`, or the `is_private` column in feeds) was not 
 
 ### GET requests
 
-`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`), with only unread items: articles marked read in `read_states` are left out, and articles with no `read_states` row count as unread. A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`. The `statusboard_summary` action also works over GET (`?action=statusboard_summary&token=...`), returning the same summary as the POST form, because the StatusBoard aggregator calls every source with GET. Any failure there returns only `{ok:false}`.
+`doGet` returns `{ok:true, service:"reader-gas"}` for a health check. It also serves YouTube feeds as RSS 2.0 (`?rss=<フィードID>`), with only unread items: articles marked read in `read_states` are left out, and articles with no `read_states` row count as unread. A feed ID that is not supported returns `{ok:false, error:"feed_not_found"}`. The `urlfetch_stats` action also works over GET (`?action=urlfetch_stats&token=...`), returning the UrlFetch consumption counts for the dedicated stats token only. The `statusboard_summary` action also works over GET (`?action=statusboard_summary&token=...`), returning the same summary as the POST form, because the StatusBoard aggregator calls every source with GET. Any failure there returns only `{ok:false}`.
 
 The app keeps the finished `?rss=` response in CacheService for 20 minutes per feed. On a cache hit, it does not read the sheet. The app clears the affected feed's cache as soon as you add or remove a star (`set_star`), save a feed, or delete one. A read-state sync (`sync_read_states`) clears every feed's RSS cache, because the unread-only contents change.
 
@@ -134,6 +134,7 @@ Failed sign-in returns `{ok:false, error:"unauthorized"}`. A read-only session t
 | `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | Set when a link is created | The SHA-256 hash and expiry time of the temporary access link. `exchange_share` reads them, `issueShareLink` writes them, and `revokeShareLink` deletes them. Do not set them by hand. |
 | `WEEKLY_ROLLUP_LAST_RUN_AT` | Set by the app | The last weekly stats run time, in milliseconds. The weekly check in `fetchFeeds` reads and writes it. Do not set it by hand. |
 | `STATUSBOARD_TOKEN` | StatusBoard | The dedicated token for `statusboard_summary`. Set the same value in the StatusBoard side. If missing or empty, the action always returns `{ok:false}`. |
+| `URLFETCH_STATS_TOKEN` | UrlFetch meter | The dedicated token for `action=urlfetch_stats` (UrlFetch consumption counts) only, sent as `token` on GET or POST. It unlocks nothing else; while unset or empty, the token entry always returns `{ok:false, error:"unauthorized"}` and the counts stay owner-only. |
 
 If the settings page does not save a property, run `PropertiesService.getScriptProperties().setProperty(...)` once from a temporary file. Open the settings page in a new tab and check that the property is still there.
 
