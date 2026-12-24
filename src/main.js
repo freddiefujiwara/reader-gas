@@ -1086,23 +1086,21 @@ function fetchAppSwitcherOverrides() {
   return overrides;
 }
 
-// Readerの非公開データシートに保存された外部アプリのリンク。
-// リンク本体はリポジトリに置かない。読み取り失敗・不正URLは配らない。
-function privateAppSwitcherLinks(ss) {
+// Reader専用の外部アプリURLはスクリプトプロパティに保存する。
+// 不正な値・取得失敗はそのリンクを表示しない。
+function privateAppSwitcherLinks() {
   const links = {};
-  try {
-    const sheet = ss.getSheetByName('app_switcher_links');
-    if (!sheet) return links;
-    const rows = sheet.getDataRange().getValues();
-    const hosts = { ha: 'ha.ze.gs', tv: 'tv.ze.gs' };
-    for (const row of rows.slice(1)) {
-      const id = String(row[0] || '');
-      if (id !== 'ha' && id !== 'tv') continue;
-      const href = String(row[1] || '').trim();
-      const prefix = 'https://' + hosts[id] + '/';
+  const entries = [
+    ['ha', 'ha.ze.gs', 'APP_SWITCHER_HA_URL'],
+    ['tv', 'tv.ze.gs', 'APP_SWITCHER_TV_URL'],
+  ];
+  for (const [id, host, property] of entries) {
+    try {
+      const href = String(scriptProperty(property) || '').trim();
+      const prefix = 'https://' + host + '/';
       if (href.startsWith(prefix) && /^[A-Za-z0-9_-]+$/.test(href.slice(prefix.length))) links[id] = href;
-    }
-  } catch (e) { /* 設定なしと同じ扱い */ }
+    } catch (e) { /* 設定なしと同じ扱い */ }
+  }
   return links;
 }
 
@@ -2434,7 +2432,7 @@ function buildListPayload(body, opts = {}) {
     } catch (e) {
       overrides = {};
     }
-    Object.assign(overrides, privateAppSwitcherLinks(ss));
+    Object.assign(overrides, privateAppSwitcherLinks());
     if (Object.keys(overrides).length) payload.appSwitcherOverrides = overrides;
     // アプリ並び順もオーナーだけに配る (未保存・壊れた値は付けない)。
     const appOrder = getAppSwitcherOrder_();
