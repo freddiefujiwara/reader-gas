@@ -6409,6 +6409,34 @@ test('applyAppSwitcherOrder: 最終書き込み優先で保存し、古い・不
   } finally { restore(); }
 });
 
+test('buildListPayload: HA/TV の設定済みリンクはオーナーだけに配布し不正URLを除外', () => {
+  const tables = {
+    feeds: [FEED_HEADERS_ROW],
+    articles: [ARTICLE_HEADERS_ROW],
+    app_switcher_links: [
+      ['id', 'url'], ['ha', 'https://ha.ze.gs/DUMMY_HA'], ['tv', 'https://tv.ze.gs/DUMMY_TV'],
+      ['ha', 'https://ha.ze.gs/'], ['tv', 'https://ha.ze.gs/WRONG'],
+      ['other', 'https://example.com/DUMMY'],
+    ],
+  };
+  globalThis.PropertiesService = { getScriptProperties: () => ({ getProperty: (k) => k === 'SPREADSHEET_ID' ? 'fake-id' : null }) };
+  globalThis.SpreadsheetApp = { openById: () => ({ getSheetByName(name) {
+    return tables[name] ? { getDataRange: () => ({ getValues: () => tables[name] }) } : null;
+  } }) };
+  try {
+    assert.deepEqual(buildListPayload({}, { includeAudioTrigger: true }).appSwitcherOverrides,
+      { ha: 'https://ha.ze.gs/DUMMY_HA', tv: 'https://tv.ze.gs/DUMMY_TV' });
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({})));
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: false })));
+    tables.app_switcher_links = [['id', 'url'], ['ha', 'https://ha.ze.gs/'], ['tv', 'http://tv.ze.gs/DUMMY']];
+    assert.ok(!('appSwitcherOverrides' in buildListPayload({}, { includeAudioTrigger: true })));
+    assert.deepEqual(sanitizeAppSwitcherOrder({ order: ['tv', 'ha'], updated_at: new Date().toISOString() }).order, ['tv', 'ha']);
+  } finally {
+    delete globalThis.PropertiesService;
+    delete globalThis.SpreadsheetApp;
+  }
+});
+
 test('buildListPayload: アプリ並び順はオーナーだけに配る', () => {
   const tables = {
     feeds: [FEED_HEADERS_ROW],

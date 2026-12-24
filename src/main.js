@@ -1086,6 +1086,26 @@ function fetchAppSwitcherOverrides() {
   return overrides;
 }
 
+// Readerの非公開データシートに保存された外部アプリのリンク。
+// リンク本体はリポジトリに置かない。読み取り失敗・不正URLは配らない。
+function privateAppSwitcherLinks(ss) {
+  const links = {};
+  try {
+    const sheet = ss.getSheetByName('app_switcher_links');
+    if (!sheet) return links;
+    const rows = sheet.getDataRange().getValues();
+    const hosts = { ha: 'ha.ze.gs', tv: 'tv.ze.gs' };
+    for (const row of rows.slice(1)) {
+      const id = String(row[0] || '');
+      if (id !== 'ha' && id !== 'tv') continue;
+      const href = String(row[1] || '').trim();
+      const prefix = 'https://' + hosts[id] + '/';
+      if (href.startsWith(prefix) && /^[A-Za-z0-9_-]+$/.test(href.slice(prefix.length))) links[id] = href;
+    }
+  } catch (e) { /* 設定なしと同じ扱い */ }
+  return links;
+}
+
 // アプリ切り替えシートの並び順。端末がローカルファーストで保存し、
 // 既読同期 (sync_read_states) に相乗りして送ってくる。サーバーは
 // スクリプトプロパティ APP_SWITCHER_ORDER に JSON
@@ -1098,7 +1118,7 @@ const APP_SWITCHER_ORDER_PROP = 'APP_SWITCHER_ORDER';
 const APP_SWITCHER_KNOWN_IDS = [
   'blog', 'everything-i-own-admin', 'tweet', 'alarm', 'health', 'asset',
   'portfolio-treemap', 'social', 'bucket-list-admin', 'xuexi', 'reader',
-  'music-admin', 'ai', 'gmail', 'tasks', 'presence', 'whiteboard',
+  'music-admin', 'ai', 'gmail', 'tasks', 'presence', 'whiteboard', 'ha', 'tv',
 ];
 const APP_SWITCHER_ORDER_MAX = 32;
 
@@ -2414,6 +2434,7 @@ function buildListPayload(body, opts = {}) {
     } catch (e) {
       overrides = {};
     }
+    Object.assign(overrides, privateAppSwitcherLinks(ss));
     if (Object.keys(overrides).length) payload.appSwitcherOverrides = overrides;
     // アプリ並び順もオーナーだけに配る (未保存・壊れた値は付けない)。
     const appOrder = getAppSwitcherOrder_();
