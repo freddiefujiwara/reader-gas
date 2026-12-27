@@ -2,7 +2,7 @@
 
 This Google Apps Script web app is the backend for the RSS reader at `/reader`. The web app uses the `doPost` JSON API to read feeds and articles and to manage feeds. Read status is kept on the device and synced to the `read_states` sheet (`sync_read_states`, owner only).
 
-Sign-in works like tweet-gas. The server checks the Google ID token and creates an owner session only for the owner.
+Sign-in works like tweet-gas. The server verifies the Google ID token locally (RS256 against Google's published signing keys, cached in the `GOOGLE_JWKS_JSON` script property with an embedded snapshot as fallback; UrlFetch is spent only when a token arrives with an unknown `kid`, to refresh the keys once) and creates an owner session only for the owner. Sign-in therefore keeps working while the account-wide UrlFetch quota is exhausted.
 
 ## How feeds update
 
@@ -130,7 +130,9 @@ Failed sign-in returns `{ok:false, error:"unauthorized"}`. A read-only session t
 | `YT_PLAY_TOKEN` | Audio | The token for the home server's `yt-play` relay. If set, the `?rss=` enclosure uses the relay URL (`<Y_ZE_GS_BASE_URL>/<token>/<動画ID>`). If missing or empty, RSS keeps the direct URL. |
 | `A_ZE_GS_BASE_URL` | Audio | The base URL of the home server's public audio host, with no trailing slash. The app gets `audio-urls.json` here, sends its own `yt-audio` requests here, and sends this address to owner sessions in `list` for browser audio requests. The app reads this property instead of storing the host in code. If missing, it skips the download and serves RSS without enclosures. |
 | `Y_ZE_GS_BASE_URL` | Audio | The base URL of the public relay host, with no trailing slash. The app uses it to build relay URLs. If missing, it keeps the direct URL. |
-| `GOOGLE_CLIENT_ID` | Optional | If set, the app requires this `aud` in ID tokens, like tweet-gas. |
+| `GOOGLE_CLIENT_ID` | Sign-in | The OAuth client ID whose `aud` ID tokens must carry, like tweet-gas. Sign-in fails closed while it is unset. |
+| `ALLOWED_EMAIL` | Sign-in | Comma-separated email addresses allowed to sign in. Sign-in fails closed while it is unset. |
+| `GOOGLE_JWKS_JSON` | Managed | Cached Google signing keys for local ID-token verification. The app writes it when the keys rotate; do not set it by hand. |
 | `SHARE_TOKEN_HASH` / `SHARE_EXPIRES_AT` | Set when a link is created | The SHA-256 hash and expiry time of the temporary access link. `exchange_share` reads them, `issueShareLink` writes them, and `revokeShareLink` deletes them. Do not set them by hand. |
 | `WEEKLY_ROLLUP_LAST_RUN_AT` | Set by the app | The last weekly stats run time, in milliseconds. The weekly check in `fetchFeeds` reads and writes it. Do not set it by hand. |
 | `STATUSBOARD_TOKEN` | StatusBoard | The dedicated token for `statusboard_summary`. Set the same value in the StatusBoard side. If missing or empty, the action always returns `{ok:false}`. |

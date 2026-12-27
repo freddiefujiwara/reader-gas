@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import {
   rowsToObjects,
   articleId,
@@ -4635,86 +4636,141 @@ test('doPost listFeeds: 応答のキー集合が固定され、行順と記事�
   } finally { restore(); }
 });
 
-// tokeninfo への UrlFetch を差し込んだ環境 (verifyIdToken と exchange_session 用)。
-function tokenInfoEnv({ responder, ss = new FakeSpreadsheet({}), extraProps = {} }) {
-  const props = fakePropertiesService({ SPREADSHEET_ID: 'fake-spreadsheet-id', ALLOWED_EMAIL: 'owner@example.com', ...extraProps });
+// ローカル JWT 検証 (verifyIdToken と exchange_session 用)。使い捨て
+// RSA 鍵で実 RS256 トークンを発行し、公開鍵を GOOGLE_JWKS_JSON に
+// 入れる。既知 kid では UrlFetch を一切使わないことを、fetch が
+// 例外を投げる環境で確かめる。フィクスチャはすべてダミー。
+const jwtTestKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwtTestJwks = JSON.stringify({
+  keys: [{
+    ...jwtTestKeyPair.publicKey.export({ format: 'jwk' }),
+    kid: 'test-kid-1', alg: 'RS256', use: 'sig',
+  }],
+});
+const base64UrlJson = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+function mintIdToken(payloadOverrides = {}, headerOverrides = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'RS256', typ: 'JWT', kid: 'test-kid-1', ...headerOverrides };
+  const payload = {
+    iss: 'https://accounts.google.com',
+    aud: 'client-123',
+    exp: now + 3600,
+    iat: now,
+    email: 'owner@example.com',
+    email_verified: 'true',
+    sub: 'subject-1',
+    ...payloadOverrides,
+  };
+  const signingInput = base64UrlJson(header) + '.' + base64UrlJson(payload);
+  const signature = sign('RSA-SHA256', Buffer.from(signingInput), jwtTestKeyPair.privateKey)
+    .toString('base64url');
+  return { token: signingInput + '.' + signature, payload };
+}
+function jwtEnv({ responder, ss = new FakeSpreadsheet({}), extraProps = {} } = {}) {
+  const props = fakePropertiesService({
+    SPREADSHEET_ID: 'fake-spreadsheet-id',
+    ALLOWED_EMAIL: 'owner@example.com',
+    GOOGLE_CLIENT_ID: 'client-123',
+    GOOGLE_JWKS_JSON: jwtTestJwks,
+    ...extraProps,
+  });
   const restore = installGasGlobals({
     SpreadsheetApp: { openById: () => ss },
     PropertiesService: props.service,
     ContentService: fakeContentService(),
     Utilities: fakeUtilities,
-    UrlFetchApp: { fetch: (url) => responder(url) },
+    UrlFetchApp: {
+      fetch: (url) => {
+        if (responder) return responder(url);
+        throw new Error('UrlFetch must not be called');
+      },
+    },
   });
-  return { restore, ss };
+  return { restore, ss, props };
 }
 const jsonHttpResponse = (code, body) => ({
   getResponseCode: () => code,
   getContentText: () => (typeof body === 'string' ? body : JSON.stringify(body)),
 });
 
-test('verifyIdToken: tokeninfo の許可ペイロードをそのまま返し、URL に id_token が乗る', () => {
-  const payload = { email: 'owner@example.com', email_verified: 'true', aud: 'client-123', sub: 'subject-1' };
-  let seenUrl = '';
-  const { restore } = tokenInfoEnv({
-    responder: (url) => { seenUrl = String(url); return jsonHttpResponse(200, payload); },
-    extraProps: { GOOGLE_CLIENT_ID: 'client-123' },
-  });
+test('verifyIdToken: 既知 kid は UrlFetch なしでローカル検証し、ペイロードをそのまま返す', () => {
+  const { token, payload } = mintIdToken();
+  const { restore } = jwtEnv();
   try {
-    assert.deepEqual(verifyIdToken('tok en/+='), payload);
-    assert.equal(seenUrl, 'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent('tok en/+='));
+    assert.deepEqual(verifyIdToken(token), payload);
   } finally { restore(); }
 });
 
-test('verifyIdToken: 非200・不正JSON・未検証メール・別メール・aud不一致はすべて null', () => {
-  const okPayload = { email: 'owner@example.com', email_verified: 'true', aud: 'client-123' };
-  const responders = [
-    () => jsonHttpResponse(400, { error: 'invalid_token' }),
-    () => jsonHttpResponse(200, 'not json'),
-    () => jsonHttpResponse(200, { ...okPayload, email_verified: 'false' }),
-    () => jsonHttpResponse(200, { ...okPayload, email: 'someone@example.com' }),
-    () => jsonHttpResponse(200, { ...okPayload, aud: 'other-client' }),
+test('verifyIdToken: 改ざん・aud不一致・期限切れ・未検証・別メール・iss不一致はすべて null (fetch なし)', () => {
+  const { token } = mintIdToken();
+  const parts = token.split('.');
+  const tamperedSig = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  const now = Math.floor(Date.now() / 1000);
+  const badTokens = [
+    parts[0] + '.' + parts[1] + '.' + tamperedSig,
+    mintIdToken({ aud: 'other-client' }).token,
+    mintIdToken({ exp: now - 3600 }).token,
+    mintIdToken({ email_verified: 'false' }).token,
+    mintIdToken({ email: 'someone@example.com' }).token,
+    mintIdToken({ iss: 'https://evil.example' }).token,
+    mintIdToken({}, { alg: 'none' }).token,
+    'not-a-jwt',
+    '',
   ];
-  for (const responder of responders) {
-    const { restore } = tokenInfoEnv({ responder, extraProps: { GOOGLE_CLIENT_ID: 'client-123' } });
-    try {
-      assert.equal(verifyIdToken('some-token'), null);
-    } finally { restore(); }
-  }
-  // 空トークンは tokeninfo を叩かずに null
-  let called = false;
-  const env = tokenInfoEnv({ responder: () => { called = true; return jsonHttpResponse(200, okPayload); } });
+  const { restore } = jwtEnv();
   try {
-    assert.equal(verifyIdToken(''), null);
-    assert.equal(called, false);
-  } finally { env.restore(); }
+    for (const bad of badTokens) assert.equal(verifyIdToken(bad), null);
+  } finally { restore(); }
+  // GOOGLE_CLIENT_ID 未設定なら aud を確かめられないので fail-closed
+  const noClient = jwtEnv({ extraProps: { GOOGLE_CLIENT_ID: '' } });
+  try {
+    assert.equal(verifyIdToken(token), null);
+  } finally { noClient.restore(); }
 });
 
-test('verifyIdToken / exchange_session: tokeninfo の例外は伝播し、doPost では ok:false でセッションは作られない', () => {
-  // 現行の verifyIdToken は UrlFetchApp.fetch の例外を握らない (非200や
-  // 検証 NG は null で返す)。例外は doPost の外側 catch で ok:false に
-  // なり、セッションは発行されない。この現行挙動を固定する。
-  const { restore, ss } = tokenInfoEnv({
+test('verifyIdToken: 未知 kid は JWKS を1回だけ取得して GOOGLE_JWKS_JSON へ保存し、次回は fetch しない', () => {
+  const { token, payload } = mintIdToken();
+  const seenUrls = [];
+  const { restore, props } = jwtEnv({
+    extraProps: { GOOGLE_JWKS_JSON: '' },
+    responder: (url) => {
+      seenUrls.push(String(url));
+      return jsonHttpResponse(200, jwtTestJwks);
+    },
+  });
+  try {
+    assert.deepEqual(verifyIdToken(token), payload);
+    assert.deepEqual(seenUrls, ['https://www.googleapis.com/oauth2/v3/certs']);
+    assert.equal(props.store.GOOGLE_JWKS_JSON, jwtTestJwks);
+    assert.deepEqual(verifyIdToken(token), payload);
+    assert.equal(seenUrls.length, 1);
+  } finally { restore(); }
+});
+
+test('verifyIdToken / exchange_session: 未知 kid で JWKS 取得に失敗したら null / unauthorized で、セッションは作られない', () => {
+  const { token } = mintIdToken();
+  const { restore, ss } = jwtEnv({
+    extraProps: { GOOGLE_JWKS_JSON: '' },
     responder: () => { throw new Error('network down'); },
   });
   const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
   try {
-    assert.throws(() => verifyIdToken('some-token'), /network down/);
-    const res = post({ action: 'exchange_session', idToken: 'some-token' });
-    assert.equal(res.ok, false);
+    assert.equal(verifyIdToken(token), null);
+    assert.deepEqual(
+      post({ action: 'exchange_session', idToken: token }),
+      { ok: false, error: 'unauthorized' },
+    );
     const sheet = ss.sheets['owner_sessions'];
     assert.ok(!sheet || sheet.rows.length <= 1, 'セッション行が作られていない');
   } finally { restore(); }
 });
 
 test('doPost exchange_session: ID トークンが通れば owner セッションが発行され、オーナー限定アクションまで使える', () => {
-  const payload = { email: 'owner@example.com', email_verified: 'true', aud: 'client-123' };
-  const { restore, ss } = tokenInfoEnv({
-    responder: () => jsonHttpResponse(200, payload),
-    extraProps: { GOOGLE_CLIENT_ID: 'client-123' },
-  });
+  const { token } = mintIdToken();
+  const { restore, ss } = jwtEnv();
   const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
   try {
-    const issued = post({ action: 'exchange_session', idToken: 'valid-token' });
+    const issued = post({ action: 'exchange_session', idToken: token });
     assert.equal(issued.ok, true);
     assert.equal(issued.role, 'owner');
     assert.ok(issued.sessionToken);
@@ -4726,12 +4782,11 @@ test('doPost exchange_session: ID トークンが通れば owner セッション
 });
 
 test('doPost exchange_session: ID トークンが拒否されれば unauthorized で、セッション行は作られない', () => {
-  const { restore, ss } = tokenInfoEnv({
-    responder: () => jsonHttpResponse(200, { email: 'owner@example.com', email_verified: 'false' }),
-  });
+  const { token } = mintIdToken({ email_verified: 'false' });
+  const { restore, ss } = jwtEnv();
   const post = (obj) => JSON.parse(doPost({ postData: { contents: JSON.stringify(obj) } }).getContent());
   try {
-    assert.deepEqual(post({ action: 'exchange_session', idToken: 'bad-token' }), { ok: false, error: 'unauthorized' });
+    assert.deepEqual(post({ action: 'exchange_session', idToken: token }), { ok: false, error: 'unauthorized' });
     const sheet = ss.sheets['owner_sessions'];
     assert.ok(!sheet || sheet.rows.length <= 1, 'セッション行が作られていない');
   } finally { restore(); }
