@@ -36,7 +36,7 @@ The browser still sends requests on a background refresh or when you add a star.
 
 By default, the newest three eligible videos in each feed get audio. Videos known to be shorter than 90 seconds do not take a slot, so the next video can take their place. This keeps Shorts and other short clips out. Videos with an unknown length still count.
 
-The app gets length with `videos.list` (`part=contentDetails`) and saves it in the `duration_sec` column of `articles`. It does this for new rows and older rows with no length. It asks once for all candidates in each channel and once per page (up to 50 items) in each playlist. Music channels use the same three-video rule as other channels. The old rule for the `音楽` category (the 20 newest, with no age limit) is gone. Use a playlist feed if you want to play more older videos.
+The app gets length with `videos.list` (`part=contentDetails`) and saves it in the `duration_sec` column of `articles`. It does this only for new rows and older rows with no length, in channels as well as playlists; when every candidate already has a saved length, it does not call `videos.list` at all. It asks once for the remaining candidates in each channel and once per page (up to 50 items) in each playlist. Music channels use the same three-video rule as other channels. The old rule for the `音楽` category (the 20 newest, with no age limit) is gone. Use a playlist feed if you want to play more older videos.
 
 Two kinds of feed skip both the three-video limit and the 90-second cutoff:
 

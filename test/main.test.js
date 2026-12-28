@@ -4118,6 +4118,104 @@ test('fetchFeeds: 既存記事の長さは再追加されなくても埋め戻�
   } finally { restore(); }
 });
 
+test('fetchFeeds: チャンネルの既存記事は長さが空の行だけ引き直し、保存済みの行は対象にしない', () => {
+  const requested = [];
+  const articleRow = (videoId, publishedAt, duration) => [
+    articleId('yt-x', videoId), 'yt-x', '動画 ' + videoId,
+    'https://www.youtube.com/watch?v=' + videoId, publishedAt,
+    '2026-11-14T01:00:00.000Z', '', 'YT チャンネル', '', duration,
+  ];
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW, YT_FEED_ROW_X],
+    articles: [
+      [...ARTICLE_HEADERS_ROW, 'star_override', 'duration_sec'],
+      articleRow('vidChFill01', '2026-11-01T00:00:00.000Z', ''),
+      articleRow('vidChKnow01', '2026-11-02T00:00:00.000Z', 321),
+    ],
+  });
+  const body = playlistBodyWith([
+    ['vidChFill01', '2026-11-01T00:00:00Z'],
+    ['vidChKnow01', '2026-11-02T00:00:00Z'],
+    ['vidChNew001', '2026-11-03T00:00:00Z'],
+  ]);
+  const restore = installGasGlobals({
+    SpreadsheetApp: { openById: () => ss },
+    PropertiesService: fakePropertiesService({
+      SPREADSHEET_ID: 'fake-spreadsheet-id', YOUTUBE_API_KEY: 'fake-api-key',
+      A_ZE_GS_BASE_URL: 'https://a.ze.gs', Y_ZE_GS_BASE_URL: 'https://y.ze.gs',
+    }).service,
+    UrlFetchApp: {
+      fetch: (url) => {
+        requested.push(String(url));
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => (String(url).includes('v3/videos?')
+            ? durationsBody({ vidChFill01: 'PT4M00S', vidChKnow01: 'PT10M39S', vidChNew001: 'PT2M00S' })
+            : body),
+        };
+      },
+    },
+    Utilities: fakeUtilities,
+  });
+  try {
+    const result = fetchFeeds(() => {});
+    assert.equal(result.ok, true);
+    assert.equal(result.added, 1); // 新規は1件だけ
+    const rows = ss.sheets['articles'].rows;
+    const durIdx = rows[0].indexOf('duration_sec');
+    assert.equal(rows[1][durIdx], 240); // 空だった行は埋め戻される
+    assert.equal(rows[2][durIdx], 321); // 保存済みの行は上書きされない
+    assert.equal(rows[3][durIdx], 120); // 新規行には長さが保存される
+    // videos.list の対象は長さが空の既存行と新規行だけに絞られる
+    const videoRequests = requested.filter((u) => u.includes('v3/videos?'));
+    assert.equal(videoRequests.length, 1);
+    assert.ok(videoRequests[0].includes('vidChFill01'));
+    assert.ok(videoRequests[0].includes('vidChNew001'));
+    assert.ok(!videoRequests[0].includes('vidChKnow01'));
+  } finally { restore(); }
+});
+
+test('fetchFeeds: チャンネルの全件に長さが保存済みなら videos.list を呼ばない', () => {
+  const requested = [];
+  const articleRow = (videoId, publishedAt, duration) => [
+    articleId('yt-x', videoId), 'yt-x', '動画 ' + videoId,
+    'https://www.youtube.com/watch?v=' + videoId, publishedAt,
+    '2026-11-14T01:00:00.000Z', '', 'YT チャンネル', '', duration,
+  ];
+  const ss = new FakeSpreadsheet({
+    feeds: [FEED_HEADERS_ROW, YT_FEED_ROW_X],
+    articles: [
+      [...ARTICLE_HEADERS_ROW, 'star_override', 'duration_sec'],
+      articleRow('vidChKnow01', '2026-11-01T00:00:00.000Z', 240),
+      articleRow('vidChKnow02', '2026-11-02T00:00:00.000Z', 321),
+    ],
+  });
+  const body = playlistBodyWith([
+    ['vidChKnow01', '2026-11-01T00:00:00Z'],
+    ['vidChKnow02', '2026-11-02T00:00:00Z'],
+  ]);
+  const restore = installGasGlobals({
+    SpreadsheetApp: { openById: () => ss },
+    PropertiesService: fakePropertiesService({
+      SPREADSHEET_ID: 'fake-spreadsheet-id', YOUTUBE_API_KEY: 'fake-api-key',
+      A_ZE_GS_BASE_URL: 'https://a.ze.gs', Y_ZE_GS_BASE_URL: 'https://y.ze.gs',
+    }).service,
+    UrlFetchApp: {
+      fetch: (url) => {
+        requested.push(String(url));
+        return { getResponseCode: () => 200, getContentText: () => body };
+      },
+    },
+    Utilities: fakeUtilities,
+  });
+  try {
+    const result = fetchFeeds(() => {});
+    assert.equal(result.ok, true);
+    assert.equal(result.added, 0);
+    assert.equal(requested.filter((u) => u.includes('v3/videos?')).length, 0);
+  } finally { restore(); }
+});
+
 test('fetchFeeds: 長さの取得に失敗しても取り込みは進む (fail-open)', () => {
   const body = playlistBodyWith([
     ['vidFailNew1', '2026-11-14T00:00:00Z'],
