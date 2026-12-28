@@ -125,7 +125,7 @@ test('batches counts in memory and flushes at 50 pending', () => {
   assert.equal(props['urlfetch_count_' + today], '50');
 });
 
-test('interval-flushes only at 20+ pending; a stats read always flushes', () => {
+test('flush minimum is 1: interval flush writes even a single pending count; a stats read always flushes', () => {
   const today = urlFetchPacificDate_();
   const realNow = Date.now;
   let now = realNow();
@@ -134,9 +134,9 @@ test('interval-flushes only at 20+ pending; a stats read always flushes', () => 
     meteredFetch_('https://example.com/a');
     now += 10000;
     meteredFetch_('https://example.com/b');
-    // 10 seconds elapsed but only 2 pending (< 20): no write,
-    // the counts stay in memory and keep accumulating.
-    assert.equal(props['urlfetch_count_' + today], undefined);
+    // Flush minimum is 1 (2026-12-28): the first pending count
+    // flushes once 10 seconds have elapsed.
+    assert.equal(props['urlfetch_count_' + today], '1');
     // Reading the stats flushes whatever is pending, any count.
     assert.equal(urlFetchStats_().counts[today], 2);
     assert.equal(props['urlfetch_count_' + today], '2');
@@ -151,14 +151,16 @@ test('interval-flushes only at 20+ pending; a stats read always flushes', () => 
   }
 });
 
-test('exit flush drops fewer than 20 pending and writes 20 or more', () => {
+test('exit flush writes even a single pending count', () => {
   const today = urlFetchPacificDate_();
-  for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
   flushUrlFetchCountOnExit_();
   assert.equal(props['urlfetch_count_' + today], undefined);
-  assert.equal(urlFetchStats_().counts[today], undefined);
-  for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
-  assert.equal(props['urlfetch_count_' + today], undefined);
+  meteredFetch_('https://example.com/');
+  flushUrlFetchCountOnExit_();
+  assert.equal(props['urlfetch_count_' + today], '1');
+  assert.equal(urlFetchStats_().counts[today], 1);
+  for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
+  assert.equal(props['urlfetch_count_' + today], '1');
   flushUrlFetchCountOnExit_();
   assert.equal(props['urlfetch_count_' + today], '20');
 });
