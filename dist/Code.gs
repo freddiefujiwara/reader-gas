@@ -2653,7 +2653,13 @@ function fetchFeeds_(fireTrigger) {
   const youtubeFeeds = selectFetchTargets(feeds);
   const existingArticleRows = readSheetAsObjects(ss, 'articles');
   const existingIds = {};
-  existingArticleRows.forEach((a) => { existingIds[a.id] = true; });
+  // 既存記事の長さの有無 (長さ取得の対象を絞る材料。プレイリスト
+  // 取り込みと同じ判定をチャンネル取り込みでも使う)。
+  const knownDurationById = {};
+  existingArticleRows.forEach((a) => {
+    existingIds[a.id] = true;
+    if (a && a.id) knownDurationById[String(a.id)] = Number(a.duration_sec) || 0;
+  });
   // duration_sec 列 (動画の長さ。スター判定で90秒未満を除く材料) の
   // 位置を決める。既存シートに無ければ遅延追加する (star_override と
   // 同じ移行パターン)。
@@ -2693,8 +2699,14 @@ function fetchFeeds_(fireTrigger) {
         if (code !== 200) throw new Error('YouTube API HTTP ' + code + youtubeApiErrorDetail(res.getContentText()));
         const entries = parseYouTubePlaylistItems(res.getContentText(), feed);
         // 候補動画の長さを videos.list で補う (90秒未満の除外判定用)。
-        // 失敗時は長さ不明のまま取り込む (fail-open)。
-        attachYouTubeDurations(entries, youtubeApiKey);
+        // UrlFetch 消費を抑えるため、対象は新規行と長さが空の既存行
+        // だけに絞る (プレイリスト取り込みと対)。全件保存済みなら
+        // videos.list 自体を呼ばない。失敗時は長さ不明のまま取り込む
+        // (fail-open)。
+        attachYouTubeDurations(entries.filter((entry) => {
+          const id = articleId(feed.id, entry.guid);
+          return !existingIds[id] || !(knownDurationById[id] > 0);
+        }), youtubeApiKey);
         addedTotal += appendNewEntries(articlesSheet, feed, entries, existingIds, fetchedAt, durationColIdx);
         // 既存記事 (再追加されない) の長さも埋め戻す。
         backfillArticleDurations(articlesSheet, feed, entries, durationColIdx);
